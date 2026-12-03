@@ -45,12 +45,16 @@ $script:DownloadState.MeasuredOptimizeRequestId=$request
 $script:DownloadState.EnableOptimizationSelection='Alternative'
 $script:DownloadState.EnableOptimizationNetworkId='network-fixture'
 $script:DownloadState.EnableOptimizationEpoch=$script:HealthEpochUtc.ToString('o')
+$script:DownloadState.LastMeasuredUtc=$script:HealthEpochUtc.ToString('o')
 $script:SelectedProxy='Alternative';$script:SelectedProxyHealthy=$true;$script:TailscaleRouteConfirmed=$true
 $script:RouteDataPathVerdict='Unknown';$script:ProofChecks=0;$script:Saved=0
 function Get-DownloadNetworkId{return 'network-fixture'}
 function Get-PairTargetRouteProof{$script:ProofChecks++;return @{Verified=$true}}
 function Save-DownloadRouteState{$script:Saved++}
 function Write-WorkerLog{param($Code,$Message)}
+$script:Quarantined=$false
+function Test-RouteQuarantined{param($Name);return $script:Quarantined}
+function Convert-DownloadUtc($Value){return [datetimeoffset]::Parse([string]$Value)}
 Complete-EnableOptimizationIfApplied
 Check ($script:DownloadState.PendingOptimizeRequestId-ceq$request) 'An unconfirmed data path was falsely marked optimized.'
 $script:RouteDataPathVerdict='KnownAvailable';$script:SelectedProxy='Current'
@@ -64,6 +68,14 @@ Check ($script:ProofChecks-eq1-and$script:Saved-eq1) 'The real route proof was s
 $script:DownloadState.PendingOptimizeRequestId=[guid]::NewGuid().ToString('D')
 Complete-EnableOptimizationIfApplied
 Check ($null-ne$script:DownloadState.PendingOptimizeRequestId) 'An older result completed a new enable request.'
+$script:DownloadState.MeasuredOptimizeRequestId=$script:DownloadState.PendingOptimizeRequestId
+$script:DownloadState.EnableOptimizationState='Applying';$script:Quarantined=$true
+Complete-EnableOptimizationIfApplied
+Check ($script:DownloadState.EnableOptimizationState-ceq'Retrying'-and$null-ne$script:DownloadState.PendingOptimizeRequestId) 'A failed applied route remained stuck or was falsely completed.'
+$script:Quarantined=$false;$script:DownloadState.MeasuredOptimizeRequestId=$script:DownloadState.PendingOptimizeRequestId
+$script:DownloadState.EnableOptimizationState='Applying';$script:DownloadState.LastMeasuredUtc=$script:HealthEpochUtc.AddMinutes(-2).ToString('o')
+Complete-EnableOptimizationIfApplied
+Check ($script:DownloadState.EnableOptimizationState-ceq'Retrying') 'An expired application attempt remained stuck indefinitely.'
 Import-TestFunction 'Update-DiscoveryProgress'
 $pending=$script:DownloadState.PendingOptimizeRequestId
 $script:DownloadState.Pool=@{Fingerprint=('a'*64);Cursor=0;Members=@('Current','Alternative');Visited=@();Scores=@();CycleComplete=$false}

@@ -866,6 +866,12 @@ function Complete-EnableOptimizationIfApplied {
         $script:DownloadState.EnableOptimizationState='Retrying';$script:DownloadState.MeasuredOptimizeRequestId=$null
         $script:DownloadNextDueUtc=[datetimeoffset]::UtcNow;Save-DownloadRouteState;return
     }
+    $applyExpired=$false
+    try{$applyExpired=([datetimeoffset]::UtcNow-(Convert-DownloadUtc $script:DownloadState.LastMeasuredUtc)).TotalSeconds-gt90}catch{$applyExpired=$true}
+    if((Test-RouteQuarantined $script:DownloadState.EnableOptimizationSelection)-or$applyExpired){
+        $script:DownloadState.EnableOptimizationState='Retrying';$script:DownloadState.MeasuredOptimizeRequestId=$null
+        $script:DownloadNextDueUtc=[datetimeoffset]::UtcNow.AddSeconds(15);Save-DownloadRouteState;return
+    }
     if($script:SelectedProxy-cne$script:DownloadState.EnableOptimizationSelection-or-not$script:SelectedProxyHealthy-or-not$script:TailscaleRouteConfirmed-or$script:RouteDataPathVerdict-cne'KnownAvailable'){return}
     if(Test-StrictPeerMode){try{$null=Get-PairTargetRouteProof}catch{return}}
     $script:DownloadState.CompletedOptimizeRequestId=$script:DownloadState.PendingOptimizeRequestId
