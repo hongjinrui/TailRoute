@@ -1,0 +1,36 @@
+name: build-and-test
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: src/peer-node/go.mod
+          cache-dependency-path: src/peer-node/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Build and test
+        shell: pwsh
+        run: ./scripts/Build.ps1
+      - name: Verify public package
+        shell: pwsh
+        run: ./scripts/Verify-PublicPackage.ps1
+      - name: Build source archive
+        shell: pwsh
+        run: ./scripts/Package.ps1
+      - name: Upload verified source archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: tailroute-source-${{ github.sha }}
+          path: |
+            .dist/tailroute-*-source.zip
+            .dist/tailroute-*-source.zip.sha256
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,8 @@
+{
+  "SchemaVersion": 1,
+  "Target": { "TailscaleIp": "100.64.0.20" },
+  "Subscription": { "Url": "https://subscription.example.invalid/clash.yaml" },
+  "Benchmark": { "Url": "http://100.64.0.20:8080/routebench.bin" },
+  "Network": { "ProxyPort": 17897, "ApiPort": 17898 },
+  "Budget": { "DailyMiB": 64, "MonthlyMiB": 1024 }
+}
