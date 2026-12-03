@@ -9,6 +9,7 @@ $render=Join-Path $project '.build\test-render';[void][IO.Directory]::CreateDire
 & (Join-Path $project 'tests\powershell\Configuration.Tests.ps1') -Project $project -RenderDirectory $render
 & (Join-Path $project 'tests\powershell\Deployment.Tests.ps1') -Project $project -RenderDirectory $render
 & (Join-Path $project 'tests\powershell\RouteScheduling.Tests.ps1') -Project $project -RenderDirectory $render
+& (Join-Path $project 'tests\powershell\SpeedSearch.Tests.ps1') -Project $project -RenderDirectory $render
 & (Join-Path $project 'tests\powershell\Downloads.Tests.ps1') -Project $project
 & (Join-Path $project 'tests\powershell\EnableOptimization.Tests.ps1') -Project $project -RenderDirectory $render
 & (Join-Path $project 'tests\powershell\WidgetOptimization.Tests.ps1') -Project $project -RenderDirectory $render

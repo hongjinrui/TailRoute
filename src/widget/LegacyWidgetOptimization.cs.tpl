@@ -47,15 +47,32 @@ namespace TailRouteWidget
                 Guid.TryParse(Get(request, "RequestId") as string, out requested) && requested != Guid.Empty &&
                 Guid.TryParse(Get(worker, "DownloadRouteCompletedOptimizeRequestId") as string, out completed) && requested == completed &&
                 Equals(Get(worker, "DownloadRouteEnableOptimizationState"), "Completed");
-            if (done)
-                return new string[] { "Enabled", Equals(Get(worker, "DownloadRouteEnableOptimizationChanged"), true) ?
-                    "本轮测速比较已完成，已切换并确认更快路线。" : "本轮测速比较已完成，保留当前路线。" };
+            if (done) return new string[] { "Enabled", CompletionMessage(worker) };
             string phase = Get(worker, "DownloadRouteProbeState") as string;
             string progress = phase == "WaitingForIdle" ? "等待连续 60 秒业务空闲后测速" :
                 phase == "Measuring" ? "正在进行实际下载比较" :
                 Equals(Get(worker, "DownloadRouteEnableOptimizationState"), "Applying") ? "正在应用并确认测速结果" :
                 Equals(Get(worker, "DownloadRouteEnableOptimizationState"), "Retrying") ? "上次比较未完成，等待重试" : "等待本次测速比较";
-            return new string[] { "Selecting", "通道已连通；本次线路优化尚未完成：" + progress + "。可点击关闭。" };
+            return new string[] { "Selecting", "通道已连通；本次线路优化尚未完成：" + SearchProgress(worker) + progress + "。可点击关闭。" };
+        }
+        public static string SearchProgress(Dictionary<string, object> worker)
+        {
+            if (Equals(Get(worker, "DownloadRouteSpeedSearchState"), "Exhausted"))
+                return "可测候选已检查，仍未找到稳定达标路线；未确认的比较继续保留，等待后续检查；";
+            if (!Equals(Get(worker, "DownloadRouteSpeedSearchState"), "Searching")) return "";
+            return "低速扩大搜索，已检查 " + Convert.ToString(Get(worker, "DownloadRouteSpeedSearchAttemptedCount"), CultureInfo.InvariantCulture) +
+                "/" + Convert.ToString(Get(worker, "DownloadRoutePoolCount"), CultureInfo.InvariantCulture) +
+                " 节点（完整复测 " + Convert.ToString(Get(worker, "DownloadRouteSpeedSearchQualifiedCount"), CultureInfo.InvariantCulture) +
+                "，失败 " + Convert.ToString(Get(worker, "DownloadRouteSpeedSearchFailedCount"), CultureInfo.InvariantCulture) + "）；";
+        }
+        public static string CompletionMessage(Dictionary<string, object> worker)
+        {
+            string search = Get(worker, "DownloadRouteSpeedSearchState") as string;
+            if (search == "Searching") return "通道已启用；" + SearchProgress(worker) + "找到稳定达标路线即停止。";
+            if (search == "Exhausted") return "本轮比较已完成；可测候选已检查，仍未找到稳定达标路线，保留已确认路线。";
+            if (search == "TargetMet") return "本轮比较已找到经两次完整测速确认的达标路线。";
+            return Equals(Get(worker, "DownloadRouteEnableOptimizationChanged"), true) ?
+                "本轮测速比较已完成，已切换并确认更快路线。" : "本轮测速比较已完成，保留当前路线。";
         }
         private static string MiB(object value)
         {

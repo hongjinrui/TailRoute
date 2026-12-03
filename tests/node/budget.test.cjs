@@ -39,11 +39,11 @@ fs.readFileSync = (file, ...args) => /[\\/]TailRoute[\\/]config\.json$/.test(Str
 const route = {TargetIP:'100.64.0.20', TargetNodeID:'nExamplePeer01CNTRL', HelperPid:20,
   HelperStartedUtc:'2026-01-01T00:00:00Z', HelperSessionId:'a'.repeat(32), InterfaceIndex:30,
   InterfaceGuid:'00000000-0000-4000-8000-000000000002', CorePid:40, CoreStartedUtc:'2026-01-01T00:00:00Z'};
-async function exercise(budget) {
+async function exercise(budget, options = {}) {
   const input = {SchemaVersion:1, RunId:'adaptive-budget-fixture', ParentPid:process.ppid, WorkerPid:process.ppid,
     CorePid:4321, HealthEpochUtc:new Date().toISOString(), NetworkId:'a'.repeat(64), OriginalSelection:'Current',
     DailyRemainingBytes:budget, PoolFingerprint:'b'.repeat(64), BatchCursor:0, CandidateNames:names,
-    StrictPeerMode:true, Policy:{MaxRunBytes:budget}};
+    StrictPeerMode:true, ExpandedSearch:options.expanded === true, Policy:{MaxRunBytes:budget}};
   const p = new Probe(input); let writes = 0;
   p.policy.IdleSeconds = 0;
   p.guard = () => {}; p.persist = () => {}; p.enabled = () => true;
@@ -51,7 +51,7 @@ async function exercise(budget) {
   p.connections = async () => ({Total:{Rx:0, Tx:0}});
   p.startMonitor = () => {}; p.observe = async () => {};
   p.discoverAsset = async () => { p.fullBytes = FULL_BYTES; };
-  p.remainingMeasurementMs = () => 180000;
+  p.remainingMeasurementMs = () => 300000;
   p.finishingTimeBudget = () => ({Finalist:30000, Screen:10000});
   p.candidateConnectivity = async () => {};
   p.select = async name => ({Name:name});
@@ -64,7 +64,7 @@ async function exercise(budget) {
   };
   p.download = async (Name, Phase) => {
     const Bytes = Phase === 'Screen' ? DEFAULTS.ScreenBytes : FULL_BYTES;
-    const speed = Name === 'Current' ? 100000 : 400000;
+    const speed = options.speed ? options.speed(Name, Phase) : Name === 'Current' ? 100000 : 400000;
     const proof = {ConnectionId:Name, Host:'derp20b.tailscale.com', Node:Name, Marker:MARKER, SelfRelay:'hkg'};
     const sample = {Name, Phase, StrictPeerMode:true, PairRouteBefore:route, PairRouteAfter:{...route},
       Bytes, ExpectedBytes:FULL_BYTES, ElapsedMs:Bytes * 1000 / speed, BytesPerSecond:speed,
@@ -94,6 +94,21 @@ async function exercise(budget) {
     assert.equal(insufficient.result.Error, 'DailyBudgetInsufficient');
     assert.equal(insufficient.writes, 0);
     assert.equal(insufficient.result.Recommendation, null); checks += 4;
+    const normal = (await exercise(12 * MiB)).result;
+    assert.equal(normal.Samples.filter(s => s.Phase === 'Screen' && s.Valid).length, 4);
+    assert.equal(normal.Samples.filter(s => /^Confirm/.test(s.Phase)).length, 4);
+    assert.equal(normal.DeferredCandidateNames.length, 2);
+    assert(normal.CountedTrafficBytes < 12 * MiB); checks += 4;
+    const expanded = (await exercise(12 * MiB, {expanded:true})).result;
+    assert.equal(expanded.StoppedAtStableFloor, true);
+    assert.equal(expanded.Samples.filter(s => /^Confirm/.test(s.Phase)).length, 2);
+    assert.equal(expanded.Metadata.SelectedStableMeetsFloor, true);
+    assert(expanded.CountedTrafficBytes < normal.CountedTrafficBytes); checks += 4;
+    const unstable = (await exercise(12 * MiB, {expanded:true, speed:(name, phase) =>
+      name === 'Current' ? 100000 : name === 'Alternative-0' ? (phase === 'Confirm2' ? 90000 : 900000) : 160000})).result;
+    assert.equal(unstable.Recommendation, 'Alternative-1');
+    assert.equal(unstable.Samples.filter(s => /^Confirm/.test(s.Phase)).length, 4);
+    assert.equal(unstable.Metadata.SelectedStableMeetsFloor, true); checks += 3;
     console.log(JSON.stringify({Suite:'AdaptiveProbeBudget', State:'Passed', Assertions:checks, ExternalNetworkCalls:0, ProductionWrites:0}));
   } finally { fs.readFileSync = originalRead; }
 })().catch(e => { console.error(e); process.exitCode = 1; });

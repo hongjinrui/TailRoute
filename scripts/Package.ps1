@@ -1,6 +1,6 @@
 #Requires -Version 7.5
 [CmdletBinding()]
-param([ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')][string]$Version='0.1.3')
+param([ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$')][string]$Version='0.1.4')
 Set-StrictMode -Version Latest;$ErrorActionPreference='Stop'
 . (Join-Path $PSScriptRoot 'Common.ps1');$project=Get-ProjectRoot;$dist=Join-Path $project '.dist';[void][IO.Directory]::CreateDirectory($dist)
 & (Join-Path $PSScriptRoot 'Verify-PublicPackage.ps1')

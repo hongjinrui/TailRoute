@@ -23,4 +23,16 @@ check(()=>assert.equal(validateInput(input,process.ppid).MaxRunBytes,DEFAULTS.Ma
 check(()=>assert.throws(()=>validateInput({...input,CandidateNames:['Fast']},process.ppid)));
 check(()=>assert.throws(()=>validateInput({...input,ParentPid:process.ppid+1},process.ppid)));
 check(()=>assert.throws(()=>validateConfig({port:7897,tun:{enable:true}})));
+const low = phase => sample('Current', phase, 120000);
+const barelyEnough = [sample('Enough','Confirm1',146000), sample('Enough','Confirm2',145000)];
+check(()=>assert.equal(rankSamples([low('BaselineBefore'),low('BaselineAfter'),...barelyEnough],'Current',DEFAULTS).Recommendation,'Enough'));
+check(()=>assert.equal(rankSamples([low('BaselineBefore'),sample('Current','BaselineAfter',180000)],'Current',DEFAULTS).Metadata.BaselineBelowFloor,false));
+check(()=>assert.equal(rankSamples([low('BaselineBefore')],'Current',DEFAULTS).Metadata.BaselineFloorKnown,false));
+check(()=>assert.equal(rankSamples([low('BaselineBefore'),low('BaselineAfter')],'Current',DEFAULTS).Metadata.BaselineBelowFloor,true));
+check(()=>assert.equal(rankSamples([slow('BaselineBefore'),slow('BaselineAfter')],'Current',DEFAULTS).Metadata.BaselineBelowFloor,true));
+check(()=>assert.equal(rankSamples([{...slow('BaselineBefore'),Error:'UserActivityDetected'},slow('BaselineAfter')],'Current',DEFAULTS).Metadata.BaselineBelowFloor,false));
+check(()=>assert.equal(rankSamples([low('BaselineBefore'),low('BaselineAfter'),sample('Spike','Confirm1',500000),sample('Spike','Confirm2',125000)],'Current',DEFAULTS).Metadata.SelectedStableMeetsFloor,false));
+check(()=>assert.equal(validateInput({...input,CandidateNames:['Current',...Array.from({length:11},(_,i)=>'Node'+i)]},process.ppid).MaxCandidates,12));
+check(()=>assert.throws(()=>validateInput({...input,CandidateNames:['Current',...Array.from({length:12},(_,i)=>'Node'+i)]},process.ppid)));
+check(()=>assert.throws(()=>validateInput({...input,Policy:{MinimumSpeedBytesPerSecond:0}},process.ppid)));
 console.log(JSON.stringify({State:'Passed',Assertions:checks,LiveNetworkCalls:0}));

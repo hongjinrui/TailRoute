@@ -13,6 +13,9 @@ function Read-ProjectConfig([string]$Path) {
  if($v.Network.ProxyPort-eq$v.Network.ApiPort){throw 'ProxyPort and ApiPort must differ.'}
  foreach($key in @('DailyMiB','MonthlyMiB')){$limit=if($key-eq'DailyMiB'){128}else{4096};if($v.Budget[$key]-lt0-or$v.Budget[$key]-gt$limit-or[long]$v.Budget[$key]-ne$v.Budget[$key]){throw "Budget.$key must be an integer from 0 to $limit."}}
  if($v.Budget.DailyMiB-gt0-and$v.Budget.MonthlyMiB-gt0-and$v.Budget.DailyMiB-gt$v.Budget.MonthlyMiB){throw 'DailyMiB must not exceed MonthlyMiB.'}
+ if(-not$v.ContainsKey('Optimization')){$v.Optimization=@{MinimumSpeedKiBps=128}}
+ $speed=$v.Optimization.MinimumSpeedKiBps
+ if(($speed-isnot[int]-and$speed-isnot[long])-or$speed-lt32-or$speed-gt4096){throw 'Optimization.MinimumSpeedKiBps must be an integer from 32 to 4096.'}
  return $v
 }
 function New-RenderValues($Config,[string]$InstallId,[string]$TargetId,[string]$AuxId,[int]$NativeMetric=5) {

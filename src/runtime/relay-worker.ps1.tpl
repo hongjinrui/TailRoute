@@ -469,7 +469,7 @@ function Save-WorkerStatus {
         StrictPeerMode = (Test-StrictPeerMode)
         PairControlProof = $script:PairControlProof
         HealthEpochUtc = $script:HealthEpochUtc.ToString('o')
-        DownloadRoutePolicy = 'TargetHttpThroughputRoundRobinManagedPool'
+        DownloadRoutePolicy = 'CandidateFirstExpandOnlyAfterRepeatedLowSpeed'
         DownloadRouteEnabled = ($script:Settings.downloadRouteEnabled -eq $true)
         DownloadRouteRequestedEnabled = $script:DownloadRequestedEnabled
         DownloadRouteProbeState = $script:DownloadProbeState
@@ -481,6 +481,11 @@ function Save-WorkerStatus {
         DownloadRouteBudgetIsSoftCap = $true
         DownloadRoutePoolCount = $(if($script:DownloadState -and $script:DownloadState.Pool){@($script:DownloadState.Pool.Members).Count}else{0})
         DownloadRoutePoolVisitedCount = $(if($script:DownloadState -and $script:DownloadState.Pool){@($script:DownloadState.Pool.Visited).Count}else{0})
+        DownloadRouteMinimumSpeedBytesPerSecond = (Get-DownloadSpeedFloor)
+        DownloadRouteSpeedSearchState = $(if($script:DownloadState -and $script:DownloadState.SpeedSearch){$script:DownloadState.SpeedSearch.State}else{'CandidateOnly'})
+        DownloadRouteSpeedSearchAttemptedCount = $(if($script:DownloadState -and $script:DownloadState.SpeedSearch){@($script:DownloadState.SpeedSearch.Attempted).Count}else{0})
+        DownloadRouteSpeedSearchQualifiedCount = $(if($script:DownloadState -and $script:DownloadState.SpeedSearch){@($script:DownloadState.SpeedSearch.Qualified).Count}else{0})
+        DownloadRouteSpeedSearchFailedCount = $(if($script:DownloadState -and $script:DownloadState.SpeedSearch){@($script:DownloadState.SpeedSearch.Failed).Count}else{0})
         DownloadRoutePoolCursor = $(if($script:DownloadState -and $script:DownloadState.Pool){$script:DownloadState.Pool.Cursor}else{0})
         DownloadRoutePendingOptimizeRequestId = $(if($script:DownloadState){$script:DownloadState.PendingOptimizeRequestId}else{$null})
         DownloadRouteCompletedOptimizeRequestId = $(if($script:DownloadState){$script:DownloadState.CompletedOptimizeRequestId}else{$null})
@@ -639,6 +644,7 @@ function Sync-DiscoveryPool {
     if($pool -isnot [Collections.IDictionary] -or $pool.Fingerprint -cne $fingerprint -or $pool.NetworkId -cne $NetworkId){
         $script:DownloadState.Pool=@{Fingerprint=$fingerprint;NetworkId=$NetworkId;Members=@($Members);Cursor=0;HealthCursor=0;Visited=@();Scores=@();
             CycleStartedUtc=$Now.ToString('o');LastCycleCompletedUtc=$null;CycleComplete=$false}
+        $script:DownloadState.SpeedSearch=$null
         Clear-DiscoveryMeasurements
         $script:DownloadNextDueUtc=$Now.AddSeconds($script:Settings.downloadRouteInitialDelaySeconds)
         Save-DownloadRouteState
@@ -646,7 +652,7 @@ function Sync-DiscoveryPool {
 }
 
 function Get-DiscoveryBatchPlan {
-    param($Pool,[string]$Current,[string[]]$PriorityNames=@())
+    param($Pool,[string]$Current,[string[]]$PriorityNames=@(),[int]$Limit=12,[int]$PriorityLimit=4)
     $members=@($Pool.Members)
     if($members.Count -eq 0 -or $Current -cnotin $members -or (Test-RouteQuarantined $Current)){return $null}
     $cursor=[Math]::Max(0,[int]$Pool.Cursor)%$members.Count
@@ -654,11 +660,11 @@ function Get-DiscoveryBatchPlan {
     # Preferred routes may keep fresh health while remaining part of the same
     # bounded batch. Reserve at least one slot for round-robin progress.
     foreach($name in $PriorityNames){
-        if($picked.Count -ge 3){break}
+        if($picked.Count -ge $PriorityLimit){break}
         if($name -and $name -cin $members -and -not $picked.Contains($name) -and -not (Test-RouteQuarantined $name)){$picked.Add($name)}
     }
     $next=$cursor
-    for($step=0;$step -lt $members.Count -and $picked.Count -lt 8;$step++){
+    for($step=0;$step -lt $members.Count -and $picked.Count -lt $Limit;$step++){
         $index=($cursor+$step)%$members.Count;$name=$members[$index];$next=($index+1)%$members.Count
         if($name -cnotin @($Pool.Visited) -and -not $picked.Contains($name) -and -not (Test-RouteQuarantined $name)){$picked.Add($name)}
     }
@@ -682,11 +688,26 @@ function Update-DiscoveryPlan {
         Sync-DiscoveryPool $members $networkId $Now
         $pool=$script:DownloadState.Pool
         if($pool -and $pool.CycleComplete -and $Now -ge $script:DownloadNextDueUtc -and -not $script:DownloadProcess){
-            $pool.Visited=@();$pool.Scores=@();$pool.CycleComplete=$false;$pool.CycleStartedUtc=$Now.ToString('o')
+            $pool.Visited=@();$pool.CycleComplete=$false;$pool.CycleStartedUtc=$Now.ToString('o')
             Save-DownloadRouteState
         }
         $preferred=Get-ValidDownloadRecommendation $members $Now
-        $script:DiscoveryBatch=Get-DiscoveryBatchPlan $pool $anchor @($preferred,[string]$script:Settings.preferredThroughputProxy)
+        $priorities=@($preferred,[string]$script:Settings.preferredThroughputProxy)
+        # Recent full-body results outrank geography; geography only orders
+        # inexpensive candidate screening and never decides the winner.
+        $priorities+=@($pool.Scores|Where-Object{
+            try{($Now-(Convert-DownloadUtc $_.MeasuredUtc)).TotalSeconds -le $script:Settings.downloadRouteResultMaxAgeSeconds}catch{$false}
+        }|Sort-Object MinBytesPerSecond -Descending|Select-Object -First 3 -ExpandProperty Name)
+        $nearby=@($members|Where-Object{$_ -match '(?i:香港|hong.?kong|\bhk\b|hkg|🇭🇰)'})
+        if($nearby.Count){
+            $offset=[int]$pool.Cursor%$nearby.Count
+            $priorities+=@($nearby[$offset],$nearby[($offset+1)%$nearby.Count])
+        }
+        if(Test-ExpandedSpeedSearch){
+            $search=$script:DownloadState.SpeedSearch
+            $scan=@{Fingerprint=$pool.Fingerprint;Members=@($members);Cursor=$pool.Cursor;Visited=@($search.Attempted)}
+            $script:DiscoveryBatch=Get-DiscoveryBatchPlan $scan $anchor @($search.Deferred) 12 5
+        }else{$script:DiscoveryBatch=Get-DiscoveryBatchPlan $pool $anchor $priorities}
         $script:BoundedHealthNames=if($script:DiscoveryBatch){@($script:DiscoveryBatch.CandidateNames)}else{@()}
         $currentHealth=$script:ProxyHealth[$Current]
         if($Current -ceq 'DIRECT' -or -not (Test-ProxyObservationFresh $currentHealth $Now) -or -not $currentHealth.Ready -or -not $currentHealth.LastAlive){
@@ -774,6 +795,7 @@ function Accept-OptimizeRequest {
     try{
         $script:DownloadState.LastOptimizeRequestId=$requestId
         $script:DownloadState.LastOptimizeRequestedUtc=(Convert-DownloadUtc $Request.RequestedUtc).ToString('o')
+        $script:DownloadState.SpeedSearch=$null
         $script:DownloadState.PendingOptimizeRequestId=$requestId
         $script:DownloadState.EnableOptimizationState='Pending'
         $script:DownloadState.EnableOptimizationSelection=$null
@@ -781,7 +803,7 @@ function Accept-OptimizeRequest {
         $script:DownloadState.EnableOptimizationChanged=$false
         if($script:DownloadState.Pool){
             # Retain the cursor: repeated real OFF/ON must not starve later nodes.
-            $script:DownloadState.Pool.Visited=@();$script:DownloadState.Pool.Scores=@();$script:DownloadState.Pool.CycleComplete=$false
+            $script:DownloadState.Pool.Visited=@();$script:DownloadState.Pool.CycleComplete=$false
             $script:DownloadState.Pool.CycleStartedUtc=$Now.ToString('o')
         }
         Save-DownloadRouteState
@@ -881,6 +903,51 @@ function Complete-EnableOptimizationIfApplied {
     Write-WorkerLog 'enable-optimization-completed' 'The requested comparison completed and its selected target route is confirmed active'
 }
 
+function Get-DownloadSpeedFloor {
+    $value=$script:Settings.downloadRouteMinimumSpeedBytesPerSecond
+    if($null-eq$value){return 131072L}
+    return [long][Math]::Max(32768,[Math]::Min(4194304,[long]$value))
+}
+
+function Test-ExpandedSpeedSearch {
+    return $script:DownloadState-and$script:DownloadState.SpeedSearch-and$script:DownloadState.SpeedSearch.State-ceq'Searching'
+}
+
+function Update-SpeedSearchResult {
+    param($Result,$Run,[bool]$Accepted,[bool]$MeasurementAccepted,[datetimeoffset]$Now)
+    if(-not$Accepted-or-not$Result.Metadata-or-not$Result.Metadata.BaselineFloorKnown){return}
+    $pool=$script:DownloadState.Pool
+    if(-not$pool-or$pool.Fingerprint-cne$Run.PoolFingerprint){return}
+    $search=$script:DownloadState.SpeedSearch
+    $floor=Get-DownloadSpeedFloor
+    if($search-and($search.PoolFingerprint-cne$pool.Fingerprint-or$search.NetworkId-cne$Run.NetworkId-or$search.Floor-ne$floor)){
+        $search=$null;$script:DownloadState.SpeedSearch=$null
+    }
+    $targetMet=$Result.Metadata.SelectedStableMeetsFloor-and$MeasurementAccepted
+    if($targetMet-and-not$search){return}
+    if(-not$search-or$search.State-cne'Searching'){
+        if($targetMet){$search.State='TargetMet';$search.CompletedUtc=$Now.ToString('o');return}
+        # Exhausted rounds cool down; a genuinely new manual ON explicitly
+        # resets the search. The next scheduled check can start another cycle.
+        if(-not$Result.Metadata.BaselineBelowFloor){return}
+        $search=@{State='Searching';PoolFingerprint=$pool.Fingerprint;NetworkId=$Run.NetworkId;Floor=$floor;
+            StartedUtc=$Now.ToString('o');CompletedUtc=$null;Attempted=@();Deferred=@();Qualified=@();Failed=@();HasComparison=$false}
+        $script:DownloadState.SpeedSearch=$search
+    }
+    $search.HasComparison=$search.HasComparison-or(Test-EnableOptimizationComparison $Result $Run)
+    $attempted=@($search.Attempted)+@($Result.Samples|Where-Object{$_.Name-cin$Run.CandidateNames}|ForEach-Object{$_.Name})
+    $attempted=@($attempted|Where-Object{$_-cin$pool.Members}|Select-Object -Unique)
+    $confirmed=@($Result.Samples|Where-Object{$_.Name-cin$Run.CandidateNames-and$_.Phase-cmatch'^Confirm[12]$'}|ForEach-Object{$_.Name}|Select-Object -Unique)
+    $deferred=@($search.Deferred)+@($Result.DeferredCandidateNames)
+    $search.Deferred=@($deferred|Where-Object{$_-cin$pool.Members-and$_-cnotin$confirmed}|Select-Object -Unique)
+    $search.Attempted=$attempted
+    $search.Qualified=@((@($search.Qualified)+@($Result.Ranking|Where-Object{$_.CompleteSamples-ge2-and$_.MinBytesPerSecond-gt0}|ForEach-Object{$_.Name}))|Where-Object{$_-cin$pool.Members}|Select-Object -Unique)
+    $search.Failed=@((@($search.Failed)+@($Result.Samples|Where-Object{-not$_.Valid-and$_.Name-cne$Run.OriginalSelection}|ForEach-Object{$_.Name}))|Where-Object{$_-cin$pool.Members-and$_-cnotin$search.Qualified}|Select-Object -Unique)
+    $remaining=@($pool.Members|Where-Object{($_-cnotin$attempted-or$_-cin$search.Deferred)-and-not(Test-RouteQuarantined $_ $Now)})
+    if($targetMet){$search.State='TargetMet';$search.CompletedUtc=$Now.ToString('o')}
+    elseif(-not$remaining.Count){$search.State='Exhausted';$search.CompletedUtc=$Now.ToString('o')}
+}
+
 function Get-DownloadRoundBudget {
     param([long]$Remaining,[long]$ConfiguredMaximum)
     # Reserve only what is available. The child sizes its candidate screening
@@ -953,7 +1020,7 @@ function Test-LastDownloadRunQualified {
 function New-DownloadPersistentState {
     return @{SchemaVersion=1;NetworkId='';Recommendation=$null;LastMeasuredUtc=$null;Ranking=@();
         MeasuredSpeedBytesPerSecond=$null;LastRunUtc=$null;LastResult='NeverRun';LastRunQualified=$false;DayBytes=@{};PendingReservation=$null;BudgetIsSoftCap=$true;
-        Pool=$null;LastOptimizeRequestId=$null;LastOptimizeRequestedUtc=$null;PendingOptimizeRequestId=$null;RouteIsolation=$null;
+        Pool=$null;SpeedSearch=$null;LastOptimizeRequestId=$null;LastOptimizeRequestedUtc=$null;PendingOptimizeRequestId=$null;RouteIsolation=$null;
         CompletedOptimizeRequestId=$null;MeasuredOptimizeRequestId=$null;EnableOptimizationState='Pending';EnableOptimizationSelection=$null;
         EnableOptimizationNetworkId='';EnableOptimizationEpoch='';EnableOptimizationChanged=$false;EnableOptimizationCompletedUtc=$null}
 }
@@ -975,7 +1042,7 @@ function Get-DownloadInitialDueUtc {
     param($State,[datetimeoffset]$Now)
     if($State.PendingOptimizeRequestId){return $Now}
     $due=$Now.AddSeconds($script:Settings.downloadRouteInitialDelaySeconds)
-    if((Test-LastDownloadRunQualified $State) -and $State.Pool -and $State.Pool.CycleComplete){
+    if((Test-LastDownloadRunQualified $State) -and -not(Test-ExpandedSpeedSearch)){
         try{$previous=(Convert-DownloadUtc $State.LastRunUtc).AddSeconds($script:Settings.downloadRouteIntervalSeconds);if($previous -gt $due){$due=$previous}}catch{}
     }
     return $due
@@ -1132,19 +1199,26 @@ function Complete-DownloadProbeResult {
     $progressEligible=$matched -and $Recovered -and $Result.Restore.Succeeded -eq $true -and $currentEpoch -and $currentConfigMatches -and
         $poolCurrent -and $timeValid -and $Run.NetworkId -ceq (Get-DownloadNetworkId) -and $Result.State -in @('Completed','Failed','Cancelled')
     if($Run.ContainsKey('PoolFingerprint')){[void](Update-DiscoveryProgress $Result $Run $progressEligible $Now)}
+    $searchAccepted=$progressEligible-and$Result.State-ceq'Completed'
+    Update-SpeedSearchResult $Result $Run $searchAccepted $measurementAccepted $Now
     if($Run.OptimizeRequestId-and$Run.OptimizeRequestId-ceq$script:DownloadState.PendingOptimizeRequestId){
-        if($measurementAccepted-and(Test-EnableOptimizationComparison $Result $Run)){
+        $compared=(Test-EnableOptimizationComparison $Result $Run)-or
+            ($script:DownloadState.SpeedSearch-and$script:DownloadState.SpeedSearch.HasComparison)
+        if($measurementAccepted-and$compared-and-not(Test-ExpandedSpeedSearch)){
             $script:DownloadState.MeasuredOptimizeRequestId=$Run.OptimizeRequestId
             $script:DownloadState.EnableOptimizationState='Applying';$script:DownloadState.EnableOptimizationSelection=$recommended
             $script:DownloadState.EnableOptimizationNetworkId=$Run.NetworkId;$script:DownloadState.EnableOptimizationEpoch=$Run.HealthEpochUtc
             $script:DownloadState.EnableOptimizationChanged=$recommended-cne$Run.OriginalSelection
-        }else{$script:DownloadState.EnableOptimizationState='Retrying'}
+        }else{$script:DownloadState.EnableOptimizationState=$(if(Test-ExpandedSpeedSearch){'Searching'}else{'Retrying'})}
     }
-    $cycleComplete=-not $Run.ContainsKey('PoolFingerprint') -or ($script:DownloadState.Pool -and $script:DownloadState.Pool.CycleComplete)
-    $retry=-not $cycleComplete -or -not $measurementAccepted -or -not $matched -or $Result.State -ne 'Completed' -or -not $Recovered -or
+    # A healthy candidate comparison ends this scheduled round; ordinary
+    # discovery does not churn through the whole subscription every 5 minutes.
+    $retry=-not $measurementAccepted -or -not $matched -or $Result.State -ne 'Completed' -or -not $Recovered -or
         $Result.Restore.Succeeded -ne $true -or -not $currentEpoch -or -not $currentConfigMatches -or -not $timeValid -or $Run.NetworkId -cne (Get-DownloadNetworkId)
     $waitingForIdle=(Test-PendingEnableOptimization)-and$matched-and$Result.Error-ceq'UserNotIdle'
-    $script:DownloadNextDueUtc=$Now.AddSeconds($(if($waitingForIdle){15}elseif($retry){$script:Settings.downloadRouteRetrySeconds}else{$script:Settings.downloadRouteIntervalSeconds}))
+    $search=$script:DownloadState.SpeedSearch
+    $exhausted=$search-and$search.State-ceq'Exhausted'
+    $script:DownloadNextDueUtc=$Now.AddSeconds($(if($waitingForIdle){15}elseif(Test-ExpandedSpeedSearch){15}elseif($exhausted){$script:Settings.downloadRouteIntervalSeconds}elseif($retry){$script:Settings.downloadRouteRetrySeconds}else{$script:Settings.downloadRouteIntervalSeconds}))
     $script:DownloadProbeState=if($Recovered){'Scheduled'}else{'RecoveryPending'}
     Save-DownloadRouteState
 }
@@ -1230,7 +1304,7 @@ function Start-DownloadProbeIfDue {
         -not (Test-DownloadSwitchEnabled) -or (Test-RouteQuarantined $script:SelectedProxy) -or
         ($script:RouteRecovery -and $script:RouteRecovery.FailureSeconds -gt 0)) { return }
     $batch=$script:DiscoveryBatch
-    if(-not $batch -or $script:SelectedProxy -cnotin $batch.CandidateNames -or @($batch.CandidateNames).Count -gt 8 -or
+    if(-not $batch -or $script:SelectedProxy -cnotin $batch.CandidateNames -or @($batch.CandidateNames).Count -gt 12 -or
         -not $script:DownloadState.Pool -or $batch.PoolFingerprint -cne $script:DownloadState.Pool.Fingerprint -or
         $script:DownloadState.Pool.NetworkId -cne $networkId){$script:DownloadProbeState='WaitingForCandidatePool';return}
     $now=[datetimeoffset]::UtcNow
@@ -1265,12 +1339,12 @@ function Start-DownloadProbeIfDue {
         $run=@{SchemaVersion=1;RunId=[guid]::NewGuid().ToString();ParentPid=$PID;WorkerPid=$PID;CorePid=$script:CoreProcess.Id;
             StrictPeerMode=(Test-StrictPeerMode);
             PoolFingerprint=$batch.PoolFingerprint;BatchCursor=[int]$batch.BatchCursor;NextBatchCursor=[int]$batch.NextCursor;
-            CandidateNames=@($batch.CandidateNames);OptimizeRequestId=$script:DownloadState.PendingOptimizeRequestId;
+            CandidateNames=@($batch.CandidateNames);ExpandedSearch=(Test-ExpandedSpeedSearch);OptimizeRequestId=$script:DownloadState.PendingOptimizeRequestId;
             ConfigHash=(Get-FileHash -LiteralPath $script:ConfigPath -Algorithm SHA256).Hash;
             HealthEpochUtc=$script:HealthEpochUtc.ToString('o');NetworkId=$networkId;OriginalSelection=$script:SelectedProxy;
             StartedUtc=$now.ToString('o');DailyRemainingBytes=$remaining;Policy=@{
-                IdleSeconds=60;IdleSampleSeconds=10;IdleTrafficBytesPerSample=8192;MaxMeasurementSeconds=180;MaxRunBytes=$round;
-                ScreenBytes=131072;ScreenTimeoutMs=5000;FullTimeoutMs=12000;ProofTimeoutMs=5000;MaxCandidates=8;
+                IdleSeconds=60;IdleSampleSeconds=10;IdleTrafficBytesPerSample=8192;MaxMeasurementSeconds=300;MaxRunBytes=$round;
+                ScreenBytes=131072;ScreenTimeoutMs=5000;FullTimeoutMs=12000;ProofTimeoutMs=5000;MaxCandidates=12;MaxValidScreens=4;MaxFinalists=2;MinimumSpeedBytesPerSecond=(Get-DownloadSpeedFloor);
                 MinImprovementRatio=1.25;MinImprovementBytesPerSecond=32768}}
         if(-not(Reserve-WorkerDownloadUsage $run $round)){
             $script:DownloadProbeState='ManagedProbeBudgetReachedOrAccountingUnavailable'
@@ -1605,7 +1679,7 @@ function Update-StartupHealthChecks {
     $names=[Collections.Generic.List[string]]::new()
     foreach($name in @($script:SelectedProxy)+@($script:BoundedHealthNames)){
         if($name -and $name -cnotin @('DIRECT','REJECT','PASS') -and -not $names.Contains([string]$name)){$names.Add([string]$name)}
-        if($names.Count -ge 8){break}
+        if($names.Count -ge 12){break}
     }
     $pending=@()
     foreach($request in @($script:BootstrapRequests)){
@@ -2109,7 +2183,7 @@ function Get-DesiredRelayProxy {
     # after the existing cooldown. This is not latency-based opportunistic
     # switching: all ordinary healthy routes retain the stable behavior below.
     if ($measuredName -and $best -and $best.Name -ceq $measuredName -and $Current -cne $measuredName -and
-        ((Test-PendingEnableOptimization)-and$script:DownloadState.EnableOptimizationState-ceq'Applying'-or
+        ((Test-PendingEnableOptimization)-and$script:DownloadState.EnableOptimizationState-cin@('Applying','Searching')-or
          ($Now.UtcDateTime - $script:LastProxySwitchUtc).TotalSeconds -ge $script:Settings.proxySwitchCooldownSeconds)) {
         return [string]$best.Name
     }
@@ -2398,7 +2472,8 @@ try {
         downloadRouteEnabled = $false; downloadRouteNodePath = ''; downloadRouteNodeSha256 = ''; downloadRouteHelperSha256 = ''
         downloadRouteIntervalSeconds = 7200; downloadRouteRetrySeconds = 300; downloadRouteInitialDelaySeconds = 60
         downloadRouteRoundBudgetBytes = 12582912; downloadRouteDailyBudgetBytes = 134217728
-        downloadRouteResultMaxAgeSeconds = 21600; downloadRouteMaxWallSeconds = 270
+        downloadRouteResultMaxAgeSeconds = 21600; downloadRouteMaxWallSeconds = 390
+        downloadRouteMinimumSpeedBytesPerSecond = 131072
         tailscaleExe = (Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe')
     }
     if ([System.IO.File]::Exists($script:SettingsPath)) {
@@ -2423,7 +2498,7 @@ try {
     $script:Settings.downloadRouteRoundBudgetBytes = [Math]::Max(1MB,[Math]::Min(12MB,[long]$script:Settings.downloadRouteRoundBudgetBytes))
     $script:Settings.downloadRouteDailyBudgetBytes = [Math]::Max(0,[Math]::Min(128MB,[long]$script:Settings.downloadRouteDailyBudgetBytes))
     $script:Settings.downloadRouteResultMaxAgeSeconds = [Math]::Max(60,[Math]::Min(21600,[int]$script:Settings.downloadRouteResultMaxAgeSeconds))
-    $script:Settings.downloadRouteMaxWallSeconds = [Math]::Max(255,[Math]::Min(270,[int]$script:Settings.downloadRouteMaxWallSeconds))
+    $script:Settings.downloadRouteMaxWallSeconds = [Math]::Max(375,[Math]::Min(390,[int]$script:Settings.downloadRouteMaxWallSeconds))
     if ($script:Settings.preferredThroughputProxy -isnot [string] -or
         $script:Settings.preferredThroughputProxy.Length -gt 200 -or
         $script:Settings.preferredThroughputProxy -match '[\x00-\x1f\x7f]') {

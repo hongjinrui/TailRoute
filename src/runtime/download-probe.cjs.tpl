@@ -15,8 +15,9 @@ const CSS_PATH = /^@@BENCH_PATH_REGEX@@$/;
 const FULL_BYTES = 861670;
 const DERPS = new Set(['derp20b.tailscale.com', 'derp20c.tailscale.com', 'derp20d.tailscale.com']);
 const DEFAULTS = Object.freeze({ IdleSeconds: 60, IdleSampleSeconds: 10, IdleTrafficBytesPerSample: 8192,
-  MaxMeasurementSeconds: 180, MaxRunBytes: 12582912, ScreenBytes: 131072, ScreenTimeoutMs: 5000,
-  FullTimeoutMs: 12000, ProofTimeoutMs: 5000, MaxCandidates: 8,
+  MaxMeasurementSeconds: 300, MaxRunBytes: 12582912, ScreenBytes: 131072, ScreenTimeoutMs: 5000,
+  FullTimeoutMs: 12000, ProofTimeoutMs: 5000, MaxCandidates: 12,
+  MaxValidScreens: 4, MaxFinalists: 2, MinimumSpeedBytesPerSecond: 131072,
   MinImprovementRatio: 1.25, MinImprovementBytesPerSecond: 32768 });
 const fault = code => Object.assign(new Error(code), { code });
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
@@ -29,18 +30,22 @@ function validateInput(x, parentPid) {
       !x.OriginalSelection || x.OriginalSelection.length > 200 || x.OriginalSelection === 'DIRECT' ||
       !Number.isSafeInteger(x.DailyRemainingBytes) || x.DailyRemainingBytes < 0 ||
       !/^[a-fA-F0-9]{64}$/.test(x.PoolFingerprint || '') || !Number.isSafeInteger(x.BatchCursor) || x.BatchCursor < 0 ||
-      !Array.isArray(x.CandidateNames) || x.CandidateNames.length < 1 || x.CandidateNames.length > 8 ||
+      !Array.isArray(x.CandidateNames) || x.CandidateNames.length < 1 || x.CandidateNames.length > 12 ||
       new Set(x.CandidateNames).size !== x.CandidateNames.length || !x.CandidateNames.includes(x.OriginalSelection) ||
       x.CandidateNames.some(n => typeof n !== 'string' || !n || n.length > 200 || /[\x00-\x1f\x7f]/.test(n) || ['DIRECT','REJECT'].includes(n))) throw fault('InvalidInput');
+  if (x.ExpandedSearch !== undefined && typeof x.ExpandedSearch !== 'boolean') throw fault('InvalidSearchMode');
   if (x.StrictPeerMode !== undefined && typeof x.StrictPeerMode !== 'boolean') throw fault('InvalidStrictMode');
   const p = { ...DEFAULTS, ...x.Policy };
   for (const key of Object.keys(DEFAULTS)) if (!Number.isFinite(p[key]) || p[key] < 0) throw fault('InvalidPolicy');
   // The parent may tighten budgets, but cannot expand this helper's approved scope.
   if (p.IdleSeconds < 60 || p.IdleSeconds > 60 || p.IdleSampleSeconds < 1 || p.IdleSampleSeconds > 10 ||
-      p.IdleTrafficBytesPerSample > 8192 || p.MaxMeasurementSeconds < 1 || p.MaxMeasurementSeconds > 180 ||
+      p.IdleTrafficBytesPerSample > 8192 || p.MaxMeasurementSeconds < 1 || p.MaxMeasurementSeconds > 300 ||
       p.MaxRunBytes < 1 || p.MaxRunBytes > DEFAULTS.MaxRunBytes || p.ScreenBytes !== DEFAULTS.ScreenBytes ||
       p.ScreenTimeoutMs < 100 || p.ScreenTimeoutMs > 5000 || p.FullTimeoutMs < 100 || p.FullTimeoutMs > 12000 ||
-      p.ProofTimeoutMs < 100 || p.ProofTimeoutMs > 5000 || !Number.isInteger(p.MaxCandidates) || p.MaxCandidates < 1 || p.MaxCandidates > 8 ||
+      p.ProofTimeoutMs < 100 || p.ProofTimeoutMs > 5000 || !Number.isInteger(p.MaxCandidates) || p.MaxCandidates < 1 || p.MaxCandidates > 12 ||
+      !Number.isInteger(p.MaxValidScreens) || p.MaxValidScreens < 1 || p.MaxValidScreens > 4 ||
+      !Number.isInteger(p.MaxFinalists) || p.MaxFinalists < 1 || p.MaxFinalists > 2 ||
+      !Number.isSafeInteger(p.MinimumSpeedBytesPerSecond) || p.MinimumSpeedBytesPerSecond < 32768 || p.MinimumSpeedBytesPerSecond > 4194304 ||
       p.MinImprovementRatio < 1.25 || p.MinImprovementBytesPerSecond < 32768) throw fault('InvalidPolicy');
   p.MaxRunBytes = Math.min(p.MaxRunBytes, x.DailyRemainingBytes);
   if (x.CandidateNames.length > p.MaxCandidates) throw fault('CandidateBatchTooLarge');
@@ -48,7 +53,7 @@ function validateInput(x, parentPid) {
 }
 function validateCandidateBatch(managed, proxies, names, original, limit) {
   if (managed?.type !== 'Selector' || managed.now !== original || !Array.isArray(managed.all) ||
-      !Array.isArray(names) || names.length < 1 || names.length > limit || names.length > 8 ||
+      !Array.isArray(names) || names.length < 1 || names.length > limit || names.length > 12 ||
       new Set(names).size !== names.length || !names.includes(original)) throw fault('CandidateBatchInvalid');
   const nonLeafTypes = new Set(['selector','urltest','fallback','loadbalance','relay','direct','reject','rejectdrop','pass','compatible']);
   for (const name of names) {
@@ -152,8 +157,26 @@ function rankSamples(samples, original, policy, expectedBytes = FULL_BYTES) {
   const deadlineBound=expectedBytes*1000/policy.FullTimeoutMs;
   const recovery=repeatedStall?ranking.find(r=>r.Name!==original&&r.Name!=='DIRECT'&&r.CompleteSamples===2&&
     r.MinBytesPerSecond>=deadlineBound*policy.MinImprovementRatio&&r.MinBytesPerSecond-deadlineBound>=policy.MinImprovementBytesPerSecond):null;
-  metadata.RecoveryAfterRepeatedDownloadDeadline=!!recovery;
-  return { Ranking: ranking, Recommendation: eligible[0]?.Name || recovery?.Name || null, Metadata: metadata };
+  // Require two independent, owned-path low baselines. A missing sample,
+  // one transient dip, or user activity never opens the subscription-wide search.
+  const floor = policy.MinimumSpeedBytesPerSecond ?? DEFAULTS.MinimumSpeedBytesPerSecond;
+  const belowFloor = (baselineQualified && baselines.every(s =>
+    (s.HttpComplete ? s.BytesPerSecond : expectedBytes * 1000 / s.ElapsedMs) < floor)) ||
+    (repeatedStall && deadlineBound < floor);
+  const floorCandidate = belowFloor ? ranking.find(r => r.Name !== original && r.CompleteSamples === 2 &&
+    r.MinBytesPerSecond >= Math.ceil(floor * 1.10)) : null;
+  // Crossing the usable floor with 10% headroom can justify recovery even
+  // when the ordinary 25% / 32 KiB/s improvement gate would reject it.
+  const recommendation = floorCandidate?.Name || eligible[0]?.Name || recovery?.Name || null;
+  const selected = ranking.find(r => r.Name === (recommendation || original));
+  metadata.RecoveryAfterRepeatedDownloadDeadline = repeatedStall && !!recommendation;
+  metadata.MinimumSpeedBytesPerSecond = floor;
+  metadata.BaselineFloorKnown = baselineQualified || repeatedStall;
+  metadata.BaselineBelowFloor = belowFloor;
+  metadata.SelectedStableMeetsFloor = !!selected && selected.CompleteSamples === 2 &&
+    selected.MinBytesPerSecond >= (recommendation ? Math.ceil(floor * 1.10) : floor);
+  metadata.FloorRecovery = !!floorCandidate;
+  return { Ranking: ranking, Recommendation: recommendation, Metadata: metadata };
 }
 function activityExcess(peer, baseline, wire, tolerance = 32768) {
   const rx = peer.Rx - baseline.Rx, tx = peer.Tx - baseline.Tx;
@@ -415,7 +438,7 @@ class Probe {
     } else this.identity(state, recovery ? this.recoveryEpoch : this.epoch);
     if (!recovery) {
       try { process.kill(this.input.ParentPid, 0); } catch { throw fault('ParentExited'); }
-      if (performance.now() - this.started >= 240000) throw fault('MeasurementDeadline');
+      if (performance.now() - this.started >= 360000) throw fault('MeasurementDeadline');
       if (this.measureStart && performance.now() - this.measureStart > this.policy.MaxMeasurementSeconds * 1000) throw fault('MeasurementDeadline');
       if (this.report.CountedTrafficBytes >= this.policy.MaxRunBytes) throw fault('TrafficBudgetReached');
     } else if (performance.now() > this.cleanupDeadline) throw fault('CleanupDeadline');
@@ -712,7 +735,7 @@ class Probe {
     return sample;
   }
   async cleanup() {
-    this.cleanupDeadline = Math.min(performance.now() + 15000, this.started + 255000);
+    this.cleanupDeadline = Math.min(performance.now() + 15000, this.started + 375000);
     clearInterval(this.monitor); clearInterval(this.controlMonitor);
     this.cancel(this.cancelled || 'MeasurementFinished');
     if (this.monitorTask) await this.monitorTask;
@@ -745,7 +768,7 @@ class Probe {
     } catch (e) { restore.SkippedForUserSwitch = !this.enabled(); restore.Error = e.code || 'RestoreFailed'; }
   }
   remainingMeasurementMs(){
-    const now=performance.now();return Math.max(0,Math.min(this.started+240000,(this.measureStart??now)+this.policy.MaxMeasurementSeconds*1000)-now);
+    const now=performance.now();return Math.max(0,Math.min(this.started+360000,(this.measureStart??now)+this.policy.MaxMeasurementSeconds*1000)-now);
   }
   finishingTimeBudget(){
     const read=Math.max(2000,Math.min(5000,this.report.LastPairOwnerCheck?.ElapsedMs||3000));
@@ -758,8 +781,18 @@ class Probe {
     // connection. This is only a failure filter; ranking still uses target
     // download throughput, never this request's latency.
     this.report.Phase='CandidateConnectivity';
-    const result=await this.api('GET','/proxies/'+encodeURIComponent(name)+'/delay?timeout=2500&url='+encodeURIComponent('https://derp20b.tailscale.com/'));
-    if(!Number.isFinite(result?.delay)||result.delay<=0)throw fault('CandidateUnreachable');
+    const hosts = this.input.ExpandedSearch ? [...DERPS] : [...DERPS].slice(0, 2);
+    for (const host of hosts) {
+      try {
+        const result = await this.api('GET', '/proxies/' + encodeURIComponent(name) +
+          '/delay?timeout=2500&url=' + encodeURIComponent('https://' + host + '/'));
+        if (Number.isFinite(result?.delay) && result.delay > 0) return;
+      } catch (e) {
+        this.guard();
+        if (!['ApiResponseRejected','ApiRequestFailed','ApiDeadline','ApiReadFailed'].includes(e.code)) throw e;
+      }
+    }
+    throw fault('CandidateUnreachable');
   }
   async run() {
     let outcome = 'Failed', cause = null;
@@ -802,10 +835,9 @@ class Probe {
       await this.download(baseline, 'BaselineBefore', await this.select(baseline));
       const screens=budgetPlan.ScreenNames;
       for (const name of screens) {
-        // Spend this round confirming two working alternatives instead of
-        // continuing through unrelated nodes until a dead route undoes useful
-        // samples. The parent rotates untested candidates into later batches.
-        if(this.report.Samples.filter(s=>s.Phase==='Screen'&&s.Valid).length>=2){this.report.ScreeningDeferredForConfirmation=true;break;}
+        // Four useful short reads provide broader choice, while preserving
+        // two full confirmations and the final current-route control sample.
+        if(this.report.Samples.filter(s=>s.Phase==='Screen'&&s.Valid).length>=this.policy.MaxValidScreens){this.report.ScreeningDeferredForConfirmation=true;break;}
         if(this.report.CountedTrafficBytes + Math.ceil(this.policy.ScreenBytes * 1.2) + budgetPlan.ReservedFinishBytes > this.policy.MaxRunBytes){
           this.report.ScreeningDeferredForBudget=true;break;
         }
@@ -826,7 +858,7 @@ class Probe {
         }
         if (!sample?.Valid) await this.select(baseline);
       }
-      const top = this.report.Samples.filter(s => s.Phase === 'Screen' && s.Valid).sort((a, b) => b.BytesPerSecond - a.BytesPerSecond).slice(0, 1);
+      const top = this.report.Samples.filter(s => s.Phase === 'Screen' && s.Valid).sort((a, b) => b.BytesPerSecond - a.BytesPerSecond).slice(0, this.policy.MaxFinalists);
       for (const candidate of top) {
         // Two complete confirmations are useful only if the final baseline
         // and cleanup can still finish. Do not consume the whole run screening.
@@ -835,7 +867,18 @@ class Probe {
         if (this.report.CountedTrafficBytes + budgetPlan.ReservedFinishBytes > this.policy.MaxRunBytes) break;
         const proof = await this.select(candidate.Name);
         for (let i = 0; i < 2; i++) if (!(await this.download(candidate.Name, 'Confirm' + (i + 1), proof)).Valid) { await this.select(baseline); break; }
+        // In expanded recovery, stop spending as soon as a twice-confirmed
+        // alternative clears the floor plus headroom. Normal batches still
+        // compare up to two finalists for a useful local optimum.
+        const confirmed = this.report.Samples.filter(s => s.Name === candidate.Name &&
+          /^Confirm[12]$/.test(s.Phase) && s.Valid && s.Bytes === this.fullBytes && samplePairRouteMatches(s));
+        if (this.input.ExpandedSearch && confirmed.length === 2 &&
+            confirmed.every(s => s.BytesPerSecond >= Math.ceil(this.policy.MinimumSpeedBytesPerSecond * 1.10))) {
+          this.report.StoppedAtStableFloor = true; break;
+        }
       }
+      this.report.DeferredCandidateNames = this.report.Samples.filter(s => s.Phase === 'Screen' && s.Valid &&
+        !this.report.Samples.some(c => c.Name === s.Name && /^Confirm[12]$/.test(c.Phase))).map(s => s.Name);
       await this.download(baseline, 'BaselineAfter', await this.select(baseline));
       await this.observe();
       outcome = 'Completed';

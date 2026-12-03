@@ -264,8 +264,7 @@ namespace TailRouteWidget
                 Equals(Field(worker, "DownloadRouteEnableOptimizationState"), "Completed");
             if (completed)
             {
-                string result = Equals(Field(worker, "DownloadRouteEnableOptimizationChanged"), true) ?
-                    "本轮测速比较已完成，已切换并确认更快路线。" : "本轮测速比较已完成，保留当前路线。";
+                string result = LegacyWidgetOptimization.CompletionMessage(worker);
                 return new RelaySnapshot(RelayState.Enabled, true, result + " " + state.Message);
             }
             string phase = Field(worker, "DownloadRouteProbeState") as string;
@@ -273,7 +272,7 @@ namespace TailRouteWidget
                 phase == "Measuring" ? "正在进行实际下载比较" :
                 Equals(Field(worker, "DownloadRouteEnableOptimizationState"), "Applying") ? "正在应用并确认测速结果" :
                 Equals(Field(worker, "DownloadRouteEnableOptimizationState"), "Retrying") ? "上次比较未完成，等待重试" : "等待本次测速比较";
-            return new RelaySnapshot(RelayState.Selecting, true, "通道已连通；本次线路优化尚未完成：" + progress + "。可点击关闭。");
+            return new RelaySnapshot(RelayState.Selecting, true, "通道已连通；本次线路优化尚未完成：" + LegacyWidgetOptimization.SearchProgress(worker) + progress + "。可点击关闭。");
         }
 
         private static string OptimizationSummary(Dictionary<string, object> worker, string fallback)

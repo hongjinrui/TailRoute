@@ -3,6 +3,18 @@ $ErrorActionPreference='Stop';Set-StrictMode -Version Latest
 . (Join-Path $Project 'scripts\Common.ps1')
 $checks=0;function Check([bool]$Value){if(-not$Value){throw 'Configuration contract failed.'};$script:checks++}
 $cfg=Read-ProjectConfig (Join-Path $Project 'examples\config.example.json')
+Check ($cfg.Optimization.MinimumSpeedKiBps-eq128)
+$legacy=$cfg|ConvertTo-Json -Depth 8|ConvertFrom-Json -AsHashtable
+$legacy.Remove('Optimization')|Out-Null
+$legacyPath=Join-Path $RenderDirectory 'floor-fixture.local.json'
+[void][IO.Directory]::CreateDirectory($RenderDirectory)
+[IO.File]::WriteAllText($legacyPath,($legacy|ConvertTo-Json -Depth 8))
+Check ((Read-ProjectConfig $legacyPath).Optimization.MinimumSpeedKiBps-eq128)
+foreach($floor in @(0,4097,'128')){
+    $bad=$cfg|ConvertTo-Json -Depth 8|ConvertFrom-Json -AsHashtable;$bad.Optimization.MinimumSpeedKiBps=$floor
+    [IO.File]::WriteAllText($legacyPath,($bad|ConvertTo-Json -Depth 8));$rejected=$false
+    try{$null=Read-ProjectConfig $legacyPath}catch{$rejected=$true};Check $rejected
+}
 $values=New-RenderValues $cfg '00000000-0000-4000-8000-000000000001' 'nExamplePeer01CNTRL' 'nExampleAux01CNTRL' 5
 Render-ProjectSources $RenderDirectory $values
 Check ([IO.File]::Exists((Join-Path $RenderDirectory 'runtime\relay-worker.ps1')))
