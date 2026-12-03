@@ -4,7 +4,7 @@ $ErrorActionPreference='Stop';$checks=0
 function Check([bool]$Value,[string]$Message){if(-not$Value){throw $Message};$script:checks++}
 $tokens=$null;$errors=$null
 $ast=[Management.Automation.Language.Parser]::ParseFile((Join-Path $RenderDirectory 'runtime\relay-worker.ps1'),[ref]$tokens,[ref]$errors)
-foreach($name in @('New-DownloadPersistentState','Get-DownloadSpeedFloor','Test-ExpandedSpeedSearch','Update-SpeedSearchResult','Test-EnableOptimizationComparison','Get-DiscoveryBatchPlan')){
+foreach($name in @('New-DownloadPersistentState','Get-DownloadSpeedFloor','Test-ExpandedSpeedSearch','Update-SpeedSearchResult','Test-EnableOptimizationComparison','Get-DiscoveryBatchPlan','Test-DownloadManagedRouteLost')){
     $fn=$ast.Find({param($a)$a-is[Management.Automation.Language.FunctionDefinitionAst]-and$a.Name-ceq$name},$true)
     . ([scriptblock]::Create($fn.Extent.Text))
 }
@@ -57,6 +57,11 @@ Check ($bounded.CandidateNames.Count-eq12) 'Normal candidate count is not bounde
 Check ((Get-DownloadSpeedFloor)-eq131072) 'Default floor changed.'
 $script:Settings.downloadRouteMinimumSpeedBytesPerSecond=262144
 Check ((Get-DownloadSpeedFloor)-eq262144) 'The configured speed floor was ignored.'
+Check (-not(Test-DownloadManagedRouteLost 'Current' $run @{Failures=1;Ready=$false})) 'One failed generic health sample cancelled a valid owned-path comparison.'
+Check (-not(Test-DownloadManagedRouteLost 'Current' $run @{Failures=2;Ready=$false})) 'Two transient generic failures bypassed the existing three-failure policy.'
+Check (Test-DownloadManagedRouteLost 'Current' $run @{Failures=3;Ready=$false}) 'Repeated failures did not cancel the measurement.'
+Check (Test-DownloadManagedRouteLost 'Other' $run @{Failures=0;Ready=$true}) 'A managed selector change did not cancel the measurement.'
+Check (Test-DownloadManagedRouteLost 'Current' $run $null) 'Missing managed route observation was silently accepted.'
 
 # Exercise the real completion scheduler: a partial pool must no longer make
 # a healthy comparison scan the remaining subscription every five minutes.

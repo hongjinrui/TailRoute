@@ -2196,6 +2196,14 @@ function Get-DesiredRelayProxy {
     return $Current
 }
 
+function Test-DownloadManagedRouteLost {
+    param([string]$Actual,$Run,$Observation)
+    # One failed HTTPS health sample is not proof that the measured target
+    # path is broken. The child still checks the real owned path throughout;
+    # sustained route loss, user activity and identity changes remain guarded.
+    return -not$Run-or$Actual-cne$Run.OriginalSelection-or-not$Observation-or[long]$Observation.Failures-ge3
+}
+
 function Update-RelaySelection {
     # One local snapshot includes static AND provider proxies, avoiding an
     # unbounded sequence of per-node HTTP timeouts on a large subscription.
@@ -2223,7 +2231,7 @@ function Update-RelaySelection {
         $entry = $script:ProxyHealth[$actual]
         $script:SelectedProxyHealthy = $actual -ne 'DIRECT' -and
             (Test-ProxyObservationFresh $entry $now) -and $entry.Ready -and $entry.LastAlive
-        if ($actual -cne $script:DownloadRun.OriginalSelection -or -not $script:SelectedProxyHealthy) {
+        if (Test-DownloadManagedRouteLost $actual $script:DownloadRun $entry) {
             Request-DownloadProbeAbort 'ManagedRouteChangedOrUnhealthy'
         }
         $script:SelectedProxy = $actual
