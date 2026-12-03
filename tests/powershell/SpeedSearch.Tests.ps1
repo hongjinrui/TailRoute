@@ -102,4 +102,14 @@ $run.BatchCursor=2;$run.NextBatchCursor=3
 Complete-DownloadProbeResult $healthy $run $true $now $members
 Check ($script:DownloadState.EnableOptimizationState-ceq'Applying') 'An adequate result skipped application verification or stayed in global search.'
 Check ($null-ne$script:DownloadState.PendingOptimizeRequestId) 'A measured result was marked complete before actual route application.'
+$script:DownloadState=New-DownloadPersistentState
+$script:DownloadState.Pool=@{Fingerprint=('a'*64);Members=$members;Cursor=0;Visited=@();Scores=@();CycleComplete=$false}
+$script:DownloadState.PendingOptimizeRequestId=$run.OptimizeRequestId
+$run.BatchCursor=0;$run.NextBatchCursor=1
+$incomplete=Report $false $true
+$incomplete.CompletedUtc=$now.ToString('o');$incomplete.Restore=@{Succeeded=$true};$incomplete.Recommendation=$null
+$incomplete.Samples=@(@{Name='Current';Phase='BaselineBefore';Valid=$true},@{Name='Failed';Phase='Screen';Valid=$false})
+Complete-DownloadProbeResult $incomplete $run $true $now $members
+Check ($script:DownloadState.EnableOptimizationState-ceq'Retrying') 'A current-route-only result falsely completed the manual comparison.'
+Check (($script:DownloadNextDueUtc-$now).TotalSeconds-eq300) 'An unfinished manual comparison was delayed for the normal two-hour interval.'
 [pscustomobject]@{Suite='ConditionalSpeedSearch';State='Passed';Assertions=$checks;ExternalNetworkCalls=0;SystemChanges=0}|ConvertTo-Json -Compress

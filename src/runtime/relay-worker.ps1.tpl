@@ -1213,7 +1213,9 @@ function Complete-DownloadProbeResult {
     }
     # A healthy candidate comparison ends this scheduled round; ordinary
     # discovery does not churn through the whole subscription every 5 minutes.
-    $retry=-not $measurementAccepted -or -not $matched -or $Result.State -ne 'Completed' -or -not $Recovered -or
+    $manualIncomplete=(Test-PendingEnableOptimization)-and$Run.OptimizeRequestId-ceq$script:DownloadState.PendingOptimizeRequestId-and
+        $script:DownloadState.EnableOptimizationState-cne'Applying'
+    $retry=$manualIncomplete -or -not $measurementAccepted -or -not $matched -or $Result.State -ne 'Completed' -or -not $Recovered -or
         $Result.Restore.Succeeded -ne $true -or -not $currentEpoch -or -not $currentConfigMatches -or -not $timeValid -or $Run.NetworkId -cne (Get-DownloadNetworkId)
     $waitingForIdle=(Test-PendingEnableOptimization)-and$matched-and$Result.Error-ceq'UserNotIdle'
     $search=$script:DownloadState.SpeedSearch
