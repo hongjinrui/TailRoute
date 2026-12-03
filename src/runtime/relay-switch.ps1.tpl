@@ -109,7 +109,12 @@ function Clear-OptimizeRequest {
 
 function Request-RouteOptimization {
     Assert-NoReparsePath $optimizeRequestPath
-    if ([IO.File]::Exists($optimizeRequestPath)) { Assert-ProtectedItem $optimizeRequestPath }
+    if ([IO.File]::Exists($optimizeRequestPath)) {
+        Assert-ProtectedItem $optimizeRequestPath
+        $existing=[IO.File]::ReadAllText($optimizeRequestPath)|ConvertFrom-Json
+        $existingId=[guid]::Empty
+        if($existing.SchemaVersion-eq1-and$existing.Reason-ceq'UserEnabled'-and[guid]::TryParse([string]$existing.RequestId,[ref]$existingId)-and$existingId-ne[guid]::Empty){return}
+    }
     $request = [ordered]@{
         SchemaVersion = 1
         RequestId = [Guid]::NewGuid().ToString('D')

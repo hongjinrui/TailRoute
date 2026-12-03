@@ -127,10 +127,10 @@ function Enable-StrictPair {
     if($currentUi.Enabled-eq$false-and$currentUi.State-in@('Disabling','Disabled')){throw 'StrictEnableCancelled'}
     if($currentUi.State-cne'Enabling'-or$currentUi.Enabled-ne$true-or[IO.File]::Exists($stopPath)-or[IO.File]::Exists($pairStop)){throw 'StrictEnableStateChanged'}
     if(-not$ready){throw 'StrictConnectionNotReady'}
-    $state.Status='Active';Save-State;Save-Ui 'Enabled' $true '指定设备路线优化已开启'
+    Request-RouteOptimization
+    $state.Status='Active';Save-State;Save-Ui 'Enabled' $true '设备通道已连接；本轮优化结果由后台确认'
     $watch=Get-OwnWatchdogTask;Assert-OwnWatchdogTask $watch
     Enable-ScheduledTask -InputObject $watch|Out-Null;Enable-ScheduledTask -InputObject $pairWatch|Out-Null
-    Request-RouteOptimization
 }
 function Invoke-StrictPairSwitch {
     try{

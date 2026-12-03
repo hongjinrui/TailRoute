@@ -62,8 +62,9 @@ namespace TailRouteWidget
                     string statusPath = Path.Combine(DirectoryPath, "status.json");
                     string workerJson = ReadSmallFile(statusPath);
                     RelaySnapshot health = AssessWorkerHealth(state, workerJson, File.GetLastWriteTimeUtc(statusPath), DateTime.UtcNow);
-                    return AssessIsolationMode(health, ReadOptional("route-manager-status.json"), ReadOptional("strict-pair-status.json"),
+                    RelaySnapshot isolated = AssessIsolationMode(health, ReadOptional("route-manager-status.json"), ReadOptional("strict-pair-status.json"),
                         workerJson, DateTimeOffset.UtcNow, ReadOptional("route-settings.json"), ReadOptional("install-state.json"));
+                    return AssessEnableOptimization(isolated, workerJson, ReadOptional("optimize.request.json"));
                 }
                 catch { return Degraded("加速开关仍开启，但暂时无法读取线路健康状态，尚未确认加速。可点击关闭。"); }
             }
@@ -251,6 +252,28 @@ namespace TailRouteWidget
         private static RelaySnapshot Degraded(string message)
         {
             return new RelaySnapshot(RelayState.Degraded, true, message);
+        }
+
+        internal static RelaySnapshot AssessEnableOptimization(RelaySnapshot state, string workerJson, string requestJson)
+        {
+            if (state.State != RelayState.Enabled || state.Enabled != true) return state;
+            Dictionary<string, object> request = ParseOptional(requestJson), worker = ParseOptional(workerJson);
+            string requestId = Field(request, "RequestId") as string;
+            bool completed = Equals(Field(request, "Reason"), "UserEnabled") &&
+                SameSession(requestId, Field(worker, "DownloadRouteCompletedOptimizeRequestId")) &&
+                Equals(Field(worker, "DownloadRouteEnableOptimizationState"), "Completed");
+            if (completed)
+            {
+                string result = Equals(Field(worker, "DownloadRouteEnableOptimizationChanged"), true) ?
+                    "本轮测速比较已完成，已切换并确认更快路线。" : "本轮测速比较已完成，保留当前路线。";
+                return new RelaySnapshot(RelayState.Enabled, true, result + " " + state.Message);
+            }
+            string phase = Field(worker, "DownloadRouteProbeState") as string;
+            string progress = phase == "WaitingForIdle" ? "等待连续 60 秒业务空闲后测速" :
+                phase == "Measuring" ? "正在进行实际下载比较" :
+                Equals(Field(worker, "DownloadRouteEnableOptimizationState"), "Applying") ? "正在应用并确认测速结果" :
+                Equals(Field(worker, "DownloadRouteEnableOptimizationState"), "Retrying") ? "上次比较未完成，等待重试" : "等待本次测速比较";
+            return new RelaySnapshot(RelayState.Selecting, true, "通道已连通；本次线路优化尚未完成：" + progress + "。可点击关闭。");
         }
 
         private static string OptimizationSummary(Dictionary<string, object> worker, string fallback)

@@ -550,7 +550,7 @@ class Probe {
     let assetPath = new URL(ASSET).pathname, head = await this.readPublicAsset('HEAD', assetPath);
     if (head.Status === 404) throw fault('AssetDiscoveryFailed');
     if (head.Status !== 200 || !Number.isSafeInteger(head.Length) || head.Length <= this.policy.ScreenBytes || head.Length > 2097152) throw fault('AssetDiscoveryFailed');
-    this.asset = 'http://' + TARGET + ':8080' + assetPath; this.fullBytes = head.Length;
+    this.asset = 'http://' + TARGET + ':@@BENCH_PORT@@' + assetPath; this.fullBytes = head.Length;
     this.report.ExpectedFullBytes = head.Length; this.report.AssetPath = assetPath;
   }
   async observe() {

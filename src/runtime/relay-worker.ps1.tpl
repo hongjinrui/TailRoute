@@ -365,7 +365,12 @@ function Reserve-WorkerDownloadUsage($Run,[long]$Bytes) {
             $cfg=[IO.File]::ReadAllText($cfgPath)|ConvertFrom-Json -AsHashtable
             Set-RelayUsageBudgets -RootDirectory $script:Root -DailyBytes ([long]$cfg.DailyBudgetBytes) -MonthlyBytes ([long]$cfg.MonthlyBudgetBytes)|Out-Null
         }
-        $result=Reserve-RelayUsageProbe -RootDirectory $script:Root -SubscriptionId $id -RequestId ([guid]$Run.RunId) -Bytes $Bytes
+        $arguments=@{RootDirectory=$script:Root;SubscriptionId=$id;RequestId=([guid]$Run.RunId);Bytes=$Bytes}
+        if($Run.ContainsKey('OptimizeRequestId')-and$Run.OptimizeRequestId){
+            if(-not(Test-PendingEnableOptimization)-or$Run.OptimizeRequestId-cne$script:DownloadState.PendingOptimizeRequestId){return $false}
+            $arguments.BudgetClass='ManualEnable';$arguments.EnableRequestId=[guid]$Run.OptimizeRequestId
+        }
+        $result=Reserve-RelayUsageProbe @arguments
         if($result.Allowed){$Run.UsageSubscriptionId=$id;return $true}
         return $false
     }catch{return $false}
@@ -478,6 +483,11 @@ function Save-WorkerStatus {
         DownloadRoutePoolVisitedCount = $(if($script:DownloadState -and $script:DownloadState.Pool){@($script:DownloadState.Pool.Visited).Count}else{0})
         DownloadRoutePoolCursor = $(if($script:DownloadState -and $script:DownloadState.Pool){$script:DownloadState.Pool.Cursor}else{0})
         DownloadRoutePendingOptimizeRequestId = $(if($script:DownloadState){$script:DownloadState.PendingOptimizeRequestId}else{$null})
+        DownloadRouteCompletedOptimizeRequestId = $(if($script:DownloadState){$script:DownloadState.CompletedOptimizeRequestId}else{$null})
+        DownloadRouteEnableOptimizationState = $(if($script:DownloadState){$script:DownloadState.EnableOptimizationState}else{'Pending'})
+        DownloadRouteEnableOptimizationSelection = $(if($script:DownloadState){$script:DownloadState.EnableOptimizationSelection}else{$null})
+        DownloadRouteEnableOptimizationChanged = $(if($script:DownloadState){$script:DownloadState.EnableOptimizationChanged}else{$false})
+        DownloadRouteEnableOptimizationCompletedUtc = $(if($script:DownloadState){$script:DownloadState.EnableOptimizationCompletedUtc}else{$null})
         LastError = $script:RecentError
         LastErrorUtc = $script:RecentErrorUtc
     }
@@ -663,7 +673,7 @@ function Update-DiscoveryPlan {
         $eligible=@($members|Where-Object{-not (Test-RouteQuarantined $_ $Now)})
         $anchor=if($script:Settings.preferredThroughputProxy -cin $eligible){[string]$script:Settings.preferredThroughputProxy}elseif($eligible.Count){$eligible[0]}else{''}
     }
-    if(-not $script:DownloadRequestedEnabled -or -not $script:DownloadState){
+    if((-not $script:DownloadRequestedEnabled-and-not(Test-PendingEnableOptimization)) -or -not $script:DownloadState){
         $script:BoundedHealthNames=@($anchor)+@($members|Where-Object{$_ -cne $anchor}|Select-Object -First 7)
         return
     }
@@ -765,6 +775,10 @@ function Accept-OptimizeRequest {
         $script:DownloadState.LastOptimizeRequestId=$requestId
         $script:DownloadState.LastOptimizeRequestedUtc=(Convert-DownloadUtc $Request.RequestedUtc).ToString('o')
         $script:DownloadState.PendingOptimizeRequestId=$requestId
+        $script:DownloadState.EnableOptimizationState='Pending'
+        $script:DownloadState.EnableOptimizationSelection=$null
+        $script:DownloadState.MeasuredOptimizeRequestId=$null
+        $script:DownloadState.EnableOptimizationChanged=$false
         if($script:DownloadState.Pool){
             # Retain the cursor: repeated real OFF/ON must not starve later nodes.
             $script:DownloadState.Pool.Visited=@();$script:DownloadState.Pool.Scores=@();$script:DownloadState.Pool.CycleComplete=$false
@@ -779,7 +793,7 @@ function Accept-OptimizeRequest {
 }
 
 function Consume-OptimizeRequest {
-    if(-not $script:DownloadRequestedEnabled -or -not $script:DownloadState -or $script:DownloadProcess -or -not (Test-DownloadSwitchEnabled)){return}
+    if(-not $script:DownloadState -or $script:DownloadProcess -or -not (Test-DownloadSwitchEnabled)){return}
     $path=Join-Path $script:Root 'optimize.request.json'
     if(-not [IO.File]::Exists($path)){return}
     try{
@@ -825,8 +839,40 @@ function Update-DiscoveryProgress {
     $pool.Scores=@($pool.Members|Where-Object{$scores.ContainsKey($_)}|ForEach-Object{$scores[$_]})
     $pool.CycleComplete=@($pool.Visited).Count -eq @($pool.Members).Count
     if($pool.CycleComplete){$pool.LastCycleCompletedUtc=$Now.ToString('o')}
-    if($Run.OptimizeRequestId -and $Run.OptimizeRequestId -ceq $script:DownloadState.PendingOptimizeRequestId){$script:DownloadState.PendingOptimizeRequestId=$null}
     return $true
+}
+
+function Test-PendingEnableOptimization {
+    if(-not$script:DownloadState){return $false}
+    $id=[guid]::Empty
+    return [guid]::TryParse([string]$script:DownloadState.PendingOptimizeRequestId,[ref]$id)-and$id-ne[guid]::Empty
+}
+
+function Test-EnableOptimizationComparison {
+    param($Result,$Run)
+    if(-not$Result-or-not$Run-or-not$Run.ContainsKey('OptimizeRequestId')-or-not$Run.OptimizeRequestId-or$Result.State-cne'Completed'-or-not$Result['Metadata']){return $false}
+    if($Result.Metadata['BaselineQualified']-ne$true-and$Result.Metadata['RecoveryAfterRepeatedDownloadDeadline']-ne$true){return $false}
+    foreach($name in @($Run.CandidateNames|Where-Object{$_-cne$Run.OriginalSelection})){
+        $confirm=@($Result.Samples|Where-Object{$_.Name-ceq$name-and$_.Phase-in@('Confirm1','Confirm2')-and$_.Valid-eq$true-and$_.HttpComplete-eq$true-and$_.Bytes-gt0})
+        if($confirm.Count-eq2-and@($confirm.Phase|Select-Object -Unique).Count-eq2){return $true}
+    }
+    return $false
+}
+
+function Complete-EnableOptimizationIfApplied {
+    if(-not(Test-PendingEnableOptimization)-or$script:DownloadState.EnableOptimizationState-cne'Applying'){return}
+    if($script:DownloadState.MeasuredOptimizeRequestId-cne$script:DownloadState.PendingOptimizeRequestId){return}
+    if($script:DownloadState.EnableOptimizationNetworkId-cne(Get-DownloadNetworkId)-or$script:DownloadState.EnableOptimizationEpoch-cne$script:HealthEpochUtc.ToString('o')){
+        $script:DownloadState.EnableOptimizationState='Retrying';$script:DownloadState.MeasuredOptimizeRequestId=$null
+        $script:DownloadNextDueUtc=[datetimeoffset]::UtcNow;Save-DownloadRouteState;return
+    }
+    if($script:SelectedProxy-cne$script:DownloadState.EnableOptimizationSelection-or-not$script:SelectedProxyHealthy-or-not$script:TailscaleRouteConfirmed-or$script:RouteDataPathVerdict-cne'KnownAvailable'){return}
+    if(Test-StrictPeerMode){try{$null=Get-PairTargetRouteProof}catch{return}}
+    $script:DownloadState.CompletedOptimizeRequestId=$script:DownloadState.PendingOptimizeRequestId
+    $script:DownloadState.PendingOptimizeRequestId=$null;$script:DownloadState.EnableOptimizationState='Completed'
+    $script:DownloadState.EnableOptimizationCompletedUtc=[datetimeoffset]::UtcNow.ToString('o')
+    Save-DownloadRouteState
+    Write-WorkerLog 'enable-optimization-completed' 'The requested comparison completed and its selected target route is confirmed active'
 }
 
 function Get-DownloadRoundBudget {
@@ -848,6 +894,7 @@ function Get-DownloadDayBudget {
             if(-not$id){return 0L}
             $usage=Get-RelayUsageSummary -RootDirectory $script:Root -SubscriptionId $id -At $Now
             if($usage.AccountingState-cne'Ready'-or$usage.SubscriptionId-cne$id){return 0L}
+            if(Test-PendingEnableOptimization){return [long][Math]::Min(12MB,[long]$script:Settings.downloadRouteRoundBudgetBytes)}
             $dayRemaining=$usage.AutomaticProbe.DayRemainingBytes
             $monthRemaining=$usage.AutomaticProbe.MonthRemainingBytes
             foreach($value in @($dayRemaining,$monthRemaining)){
@@ -857,6 +904,7 @@ function Get-DownloadDayBudget {
             return [long][Math]::Min([long]$dayRemaining,[long]$monthRemaining)
         }catch{return 0L}
     }
+    if(Test-PendingEnableOptimization){return [long][Math]::Min(12MB,[long]$script:Settings.downloadRouteRoundBudgetBytes)}
     $day = $Now.UtcDateTime.ToString('yyyy-MM-dd')
     if (-not $script:DownloadState.DayBytes.ContainsKey($day)) { $script:DownloadState.DayBytes[$day] = 0L }
     return [long][Math]::Max(0, [long]$script:Settings.downloadRouteDailyBudgetBytes - [long]$script:DownloadState.DayBytes[$day])
@@ -864,7 +912,7 @@ function Get-DownloadDayBudget {
 
 function Update-DownloadDependencyAvailability {
     param([datetimeoffset]$Now=[datetimeoffset]::UtcNow,[switch]$Force)
-    if(-not $script:DownloadRequestedEnabled){$script:Settings.downloadRouteEnabled=$false;return $false}
+    if(-not $script:DownloadRequestedEnabled-and-not(Test-PendingEnableOptimization)){$script:Settings.downloadRouteEnabled=$false;return $false}
     if(-not $Force -and $script:DownloadDependenciesReady){return $true}
     if(-not $Force -and $Now -lt $script:DownloadDependencyRetryUtc){return $false}
     try {
@@ -899,7 +947,9 @@ function Test-LastDownloadRunQualified {
 function New-DownloadPersistentState {
     return @{SchemaVersion=1;NetworkId='';Recommendation=$null;LastMeasuredUtc=$null;Ranking=@();
         MeasuredSpeedBytesPerSecond=$null;LastRunUtc=$null;LastResult='NeverRun';LastRunQualified=$false;DayBytes=@{};PendingReservation=$null;BudgetIsSoftCap=$true;
-        Pool=$null;LastOptimizeRequestId=$null;LastOptimizeRequestedUtc=$null;PendingOptimizeRequestId=$null;RouteIsolation=$null}
+        Pool=$null;LastOptimizeRequestId=$null;LastOptimizeRequestedUtc=$null;PendingOptimizeRequestId=$null;RouteIsolation=$null;
+        CompletedOptimizeRequestId=$null;MeasuredOptimizeRequestId=$null;EnableOptimizationState='Pending';EnableOptimizationSelection=$null;
+        EnableOptimizationNetworkId='';EnableOptimizationEpoch='';EnableOptimizationChanged=$false;EnableOptimizationCompletedUtc=$null}
 }
 
 function Restore-DownloadPersistentState {
@@ -940,7 +990,7 @@ function Initialize-DownloadRoute {
             $script:DownloadState.LastResult='InvalidStateBudgetBlockedToday'
         }
     }
-    if (-not $script:DownloadRequestedEnabled) { $script:DownloadProbeState='Disabled'; return }
+    if (-not $script:DownloadRequestedEnabled-and-not(Test-PendingEnableOptimization)) { $script:DownloadProbeState='Disabled'; return }
     $script:DownloadNextDueUtc=Get-DownloadInitialDueUtc $script:DownloadState ([datetimeoffset]::UtcNow)
     $script:DownloadProbeState='Scheduled'
     [void](Update-DownloadDependencyAvailability -Force)
@@ -1076,10 +1126,19 @@ function Complete-DownloadProbeResult {
     $progressEligible=$matched -and $Recovered -and $Result.Restore.Succeeded -eq $true -and $currentEpoch -and $currentConfigMatches -and
         $poolCurrent -and $timeValid -and $Run.NetworkId -ceq (Get-DownloadNetworkId) -and $Result.State -in @('Completed','Failed','Cancelled')
     if($Run.ContainsKey('PoolFingerprint')){[void](Update-DiscoveryProgress $Result $Run $progressEligible $Now)}
+    if($Run.OptimizeRequestId-and$Run.OptimizeRequestId-ceq$script:DownloadState.PendingOptimizeRequestId){
+        if($measurementAccepted-and(Test-EnableOptimizationComparison $Result $Run)){
+            $script:DownloadState.MeasuredOptimizeRequestId=$Run.OptimizeRequestId
+            $script:DownloadState.EnableOptimizationState='Applying';$script:DownloadState.EnableOptimizationSelection=$recommended
+            $script:DownloadState.EnableOptimizationNetworkId=$Run.NetworkId;$script:DownloadState.EnableOptimizationEpoch=$Run.HealthEpochUtc
+            $script:DownloadState.EnableOptimizationChanged=$recommended-cne$Run.OriginalSelection
+        }else{$script:DownloadState.EnableOptimizationState='Retrying'}
+    }
     $cycleComplete=-not $Run.ContainsKey('PoolFingerprint') -or ($script:DownloadState.Pool -and $script:DownloadState.Pool.CycleComplete)
     $retry=-not $cycleComplete -or -not $measurementAccepted -or -not $matched -or $Result.State -ne 'Completed' -or -not $Recovered -or
         $Result.Restore.Succeeded -ne $true -or -not $currentEpoch -or -not $currentConfigMatches -or -not $timeValid -or $Run.NetworkId -cne (Get-DownloadNetworkId)
-    $script:DownloadNextDueUtc=$Now.AddSeconds($(if($retry){$script:Settings.downloadRouteRetrySeconds}else{$script:Settings.downloadRouteIntervalSeconds}))
+    $waitingForIdle=(Test-PendingEnableOptimization)-and$matched-and$Result.Error-ceq'UserNotIdle'
+    $script:DownloadNextDueUtc=$Now.AddSeconds($(if($waitingForIdle){15}elseif($retry){$script:Settings.downloadRouteRetrySeconds}else{$script:Settings.downloadRouteIntervalSeconds}))
     $script:DownloadProbeState=if($Recovered){'Scheduled'}else{'RecoveryPending'}
     Save-DownloadRouteState
 }
@@ -1113,7 +1172,18 @@ function Update-DownloadProbeSupervisor {
         # This Process instance was created by this worker; never discover/kill by name.
         $script:DownloadProcess.Kill($true)
     }
-    if (-not $script:DownloadProcess.HasExited) { return }
+    if (-not $script:DownloadProcess.HasExited) {
+        try{
+            $progressPath=Join-Path $script:Root 'download-route-result.json'
+            if([IO.File]::Exists($progressPath)-and(Get-Item -LiteralPath $progressPath).Length-le2MB){
+                $progress=[IO.File]::ReadAllText($progressPath)|ConvertFrom-Json -AsHashtable
+                if((Test-DownloadResultIdentity $progress $script:DownloadRun)-and$progress.State-in@('WaitingForIdle','Measuring')){
+                    $script:DownloadProbeState=if($progress.State-ceq'Measuring'){'Measuring'}else{'WaitingForIdle'}
+                }
+            }
+        }catch{}
+        return
+    }
     $run=$script:DownloadRun; $result=$null; $recovered=$false; $members=@()
     try {
         $resultPath=Join-Path $script:Root 'download-route-result.json'
@@ -1134,6 +1204,7 @@ function Update-DownloadProbeSupervisor {
 }
 
 function Start-DownloadProbeIfDue {
+    if((Test-PendingEnableOptimization)-and$script:DownloadState.EnableOptimizationState-ceq'Applying'){return}
     if (-not $script:Settings.downloadRouteEnabled -or $script:DownloadProcess) { return }
     if((Test-StrictPeerMode)-and[datetimeoffset]::UtcNow-ge$script:DownloadNextDueUtc){
         try{$null=Get-PairTargetRouteProof}catch{
@@ -1220,6 +1291,7 @@ function Start-DownloadProbeIfDue {
         $script:DownloadDrains=@($process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null),$process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null))
         $process.StandardInput.WriteLine(($run|ConvertTo-Json -Depth 8 -Compress)); $process.StandardInput.Flush()
         $script:DownloadProbeState='WaitingForIdle'
+        if($run.OptimizeRequestId){$script:DownloadState.EnableOptimizationState='Measuring';Save-DownloadRouteState}
         Write-WorkerLog 'download-probe-started' $run.RunId
     } catch {
         if($script:DownloadProcess){Request-DownloadProbeAbort 'StartFailed'}else{Release-DownloadProbe}
@@ -1468,7 +1540,9 @@ function Reset-ProxySelectionState {
     $script:SelectionInitialized = $false
     $script:SelectedProxyHealthy = $false
     $script:AccelerationState = 'WaitingForHealthyProxy'
-    if(-not $PreserveDownloadSchedule -and $script:DownloadRequestedEnabled){
+    if(Test-PendingEnableOptimization){
+        $script:DownloadNextDueUtc=$script:HealthEpochUtc
+    }elseif(-not $PreserveDownloadSchedule -and $script:DownloadRequestedEnabled){
         $script:DownloadNextDueUtc=$script:HealthEpochUtc.AddSeconds($script:Settings.downloadRouteInitialDelaySeconds)
     }
 }
@@ -1498,6 +1572,7 @@ function Update-RelayMaintenance {
     Update-RelaySelection
     Update-StartupHealthChecks
     Update-TailscalePreference
+    Complete-EnableOptimizationIfApplied
     if($ProviderReady){
         try{Start-DownloadProbeIfDue}catch{
             $script:DownloadProbeState='ConfigurationUnavailable'
@@ -2028,7 +2103,8 @@ function Get-DesiredRelayProxy {
     # after the existing cooldown. This is not latency-based opportunistic
     # switching: all ordinary healthy routes retain the stable behavior below.
     if ($measuredName -and $best -and $best.Name -ceq $measuredName -and $Current -cne $measuredName -and
-        ($Now.UtcDateTime - $script:LastProxySwitchUtc).TotalSeconds -ge $script:Settings.proxySwitchCooldownSeconds) {
+        ((Test-PendingEnableOptimization)-and$script:DownloadState.EnableOptimizationState-ceq'Applying'-or
+         ($Now.UtcDateTime - $script:LastProxySwitchUtc).TotalSeconds -ge $script:Settings.proxySwitchCooldownSeconds)) {
         return [string]$best.Name
     }
     # Retain a qualified current route while it remains usable. A small HTTPS

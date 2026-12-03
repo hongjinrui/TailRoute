@@ -25,6 +25,7 @@ $texts=@(Get-ChildItem -LiteralPath $custom -Recurse -File|ForEach-Object{[IO.Fi
 Check (-not@($texts|Where-Object{$_-match'@@[A-Z_]+@@|100\.64\.0\.20|nExamplePeer01CNTRL'}).Count) 'An example identity or unresolved token survived deployment.'
 $probe=[IO.File]::ReadAllText((Join-Path $custom 'runtime\download-probe.cjs'))
 Check ($probe.Contains($cfg.Benchmark.Url)) 'The configured benchmark URL was not rendered.'
+Check (-not$probe.Contains(":8080'")) 'A fixed benchmark port survived the custom deployment.'
 $supervisor=[IO.File]::ReadAllText((Join-Path $custom 'runtime\pair-supervisor.ps1'))
 foreach($value in @($cfg.Target.TailscaleIp,'19197','19081','/resources/throughput-v2.bin')){
  Check ($supervisor.Contains($value)) ('Missing deployment value: '+$value)

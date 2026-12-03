@@ -36,9 +36,9 @@ For a target without a suitable HTTP resource, copy the built benchmark server t
 
 Keep the server running for background measurements; startup instructions are in the deployment guide. This exposes `/routebench.bin`, generated entirely in memory. Use the target's own Tailscale address and permit that port through its firewall.
 
-The floating switch controls the channel. Its settings entry manages the independent subscription, measurement budgets and usage history. To change the target, edit the configuration and rerun the installer with `-Reconfigure`.
+The floating switch controls the channel. Every genuine OFF-to-ON action requires one bounded download comparison, independently metered and exempt from the automatic daily/monthly budgets. Each run still has a 12 MiB cap. The UI distinguishes a connected channel from an unfinished comparison, and reports completion only after the matching request has qualified measurements and its selected target route is confirmed active. Failed, cancelled or deferred measurements remain pending. A completed comparison can retain the current route; it does not imply that every node in the subscription was tested. Its settings entry manages the independent subscription, measurement budgets and usage history. To change the target, edit the configuration and rerun the installer with `-Reconfigure`.
 
-Measurements wait for approximately 60 seconds of target inactivity. Candidate nodes are scanned in batches, followed by two complete confirmation downloads and a comparison against the current route. The completed pool is revisited every two hours. Measurement budgets default to 64 MiB daily and 1024 MiB monthly; normal application traffic is accounted separately.
+Measurements wait for approximately 60 seconds of target inactivity. Candidate nodes are scanned in batches, followed by two complete confirmation downloads and a comparison against the current route. The completed pool is revisited every two hours. Automatic measurement budgets default to 64 MiB daily and 1024 MiB monthly; switch-triggered measurements and normal application traffic are accounted separately.
 
 ```powershell
 pwsh -ExecutionPolicy Bypass -File .\Uninstall.ps1

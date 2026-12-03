@@ -29,6 +29,12 @@ namespace TailRouteWidget {
    var menu=new ContextMenu();var exit=new MenuItem{Header="退出浮标（保持连接状态）"};exit.Click+=(s,e)=>Close();menu.Items.Add(exit);ContextMenu=menu;
    timer.Interval=TimeSpan.FromSeconds(2);timer.Tick+=(s,e)=>Refresh();Loaded+=(s,e)=>{Refresh();timer.Start();};Closed+=(s,e)=>timer.Stop();
   }
-  void Refresh(){current=RelaySettings.Read();toggle.Content=current.Enabled==true?"设备路线优化 · 已开启":"设备路线优化 · 已关闭";toggle.IsEnabled=current.Enabled.HasValue&&current.State!=RelayState.Unknown&&current.State!=RelayState.Disabling;status.Text=current.Message??current.State.ToString();}
+  void Refresh(){
+   current=RelaySettings.Read();string caption=current.State==RelayState.Disabled?"已关闭":current.State==RelayState.Disabling?"关闭中":
+    current.State==RelayState.Enabled?"本轮已完成":current.State==RelayState.Selecting?"优化中":
+    current.State==RelayState.Enabling||current.State==RelayState.WaitingChannel?"连接中":"状态待确认";
+   toggle.Content="设备路线优化 · "+caption;toggle.IsEnabled=current.Enabled.HasValue&&current.State!=RelayState.Unknown&&current.State!=RelayState.Disabling;
+   status.Text=current.Message??current.State.ToString();
+  }
  }
 }

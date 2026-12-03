@@ -319,7 +319,7 @@ namespace TailRouteWidget
                 HorizontalAlignment = HorizontalAlignment.Left, Foreground = Brushes.Black, IsEnabled = false, Visibility = Visibility.Collapsed };
             connection.Children.Add(loginAuxiliary);
             TextBlock applied = Label("尚未读取连接设置；选择目标不等于已经生效。", 11, Muted); connection.Children.Add(applied);
-            StackPanel budget = Section(page, "下载测速预算（不含保活和业务）");
+            StackPanel budget = Section(page, "自动测速预算（手动开关另计）");
             StackPanel budgetRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 5, 0, 6) };
             TextBox daily = new TextBox { Text = "64", Width = 75, Height = 29, Padding = new Thickness(5), Foreground = Brushes.Black };
             TextBox monthly = new TextBox { Text = "1024", Width = 85, Height = 29, Padding = new Thickness(5), Foreground = Brushes.Black };
@@ -480,6 +480,7 @@ namespace TailRouteWidget
             Dictionary<string, object> month = Map(Get(usage, "ToolMonth"));
             if (month == null) return "本工具本月：尚未记录\n尚未开始计量，不代表用量为 0。";
             Dictionary<string, object> probe = Map(Get(month, "AutomaticProbe"));
+            Dictionary<string, object> manual = Map(Get(month, "ManualEnableProbe"));
             string paused = Flag(usage, "IsHistorical") == true ? "留存订阅记录（非当前线路）。\n" : Text(usage, "AccountingState") == "Unavailable" ? "计量暂不可用，以下为最近记录。\n" : "";
             return paused + "本工具 " + Safe(Text(month, "Month"), "本月") + " · 所选订阅：已跟踪 " + Quantity(Get(month, "TrackedBytes")) +
                 "\n健康探测估算：" + Quantity(Get(month, "HealthEstimatedBytes")) + "  ·  其他估算：" + Quantity(Get(month, "OtherEstimatedBytes")) +
@@ -487,6 +488,7 @@ namespace TailRouteWidget
                 "\n全部订阅已跟踪：" + Quantity(Get(month, "AllSubscriptionsTrackedBytes")) + "（含尚未归属 " + Quantity(Get(month, "UnknownAttributionTrackedBytes")) + "）" +
                 "\n自动测速合计本月计入：" + Quantity(Get(probe, "MonthCountedBytes")) + " / " + Quantity(Get(probe, "MonthlyBudgetBytes")) +
                 "；今日：" + Quantity(Get(probe, "DayCountedBytes")) + " / " + Quantity(Get(probe, "DailyBudgetBytes")) +
+                "\n手动开关测速（独立计量，不受自动额度限制）：本月 " + Quantity(Get(manual, "MonthCountedBytes")) + "；今日 " + Quantity(Get(manual, "DayCountedBytes")) +
                 "\n测速计量与已跟踪流量可能重叠，不相加；账单以服务商为准。\n" + Updated(Get(usage, "UpdatedUtc"));
         }
         internal static string DescribeHistory(Dictionary<string, object> usage)
@@ -494,7 +496,7 @@ namespace TailRouteWidget
             object[] history = Get(usage, "History") as object[]; if (history == null || history.Length == 0) return "历史月份：尚未记录";
             List<string> rows = new List<string> { "历史月份 · 已跟踪 / 补充估算" };
             foreach (Dictionary<string, object> row in history.Select(Map).OrderByDescending(r => Text(r, "Month"), StringComparer.Ordinal).Take(12))
-            { string month = Text(row, "Month"); DateTime parsed; if (!DateTime.TryParseExact(month, "yyyy-MM", CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed)) continue; rows.Add(month + "    " + Quantity(Get(row, "TrackedBytes")) + " / " + Quantity(Get(row, "EstimatedBytes")) + "\n自动测速结算：" + Quantity(Get(row, "ProbeSettledBytes")) + "（与跟踪重叠）"); }
+            { string month = Text(row, "Month"); DateTime parsed; if (!DateTime.TryParseExact(month, "yyyy-MM", CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed)) continue; rows.Add(month + "    " + Quantity(Get(row, "TrackedBytes")) + " / " + Quantity(Get(row, "EstimatedBytes")) + "\n测速结算（含手动）：" + Quantity(Get(row, "ProbeSettledBytes")) + "（与跟踪重叠）"); }
             return rows.Count == 1 ? "历史月份：尚未记录" : String.Join("\n", rows);
         }
         internal static List<RouteUsageChoice> UsageChoices(Dictionary<string, object> usage)

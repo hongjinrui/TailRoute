@@ -185,6 +185,22 @@ try{
     Throws {Reserve-RelayUsageProbe $fixture $id ([guid]::NewGuid()) 1 -At $march} 'UsageLedgerCorrupt' 'oversized long term state blocks new allowance'
     Equal (Get-Item -LiteralPath $ledgerPath).Length 16777217L 'oversized state not cleared'
     [IO.File]::WriteAllBytes($ledgerPath,$saved)
+    $april=[datetimeoffset]::Parse('2027-04-01T00:00:00Z')
+    $null=Set-RelayUsageBudgets $fixture -DailyBytes 0 -MonthlyBytes 0 -At $april
+    Check (-not(Reserve-RelayUsageProbe $fixture $id ([guid]::NewGuid()) 1 -At $april).Allowed) 'automatic probes respect exhausted budgets'
+    $manualRun=[guid]::NewGuid();$enableRequest=[guid]::NewGuid()
+    Check (Reserve-RelayUsageProbe $fixture $id $manualRun 12MB -At $april -BudgetClass ManualEnable -EnableRequestId $enableRequest).Allowed 'manual enable bypasses automatic day and month limits'
+    Check (Reserve-RelayUsageProbe $fixture $id $manualRun 12MB -At $april -BudgetClass ManualEnable -EnableRequestId $enableRequest).Idempotent 'manual reservation is idempotent'
+    $manualSummary=Get-RelayUsageSummary $fixture $id -At $april
+    Equal $manualSummary.AutomaticProbe.MonthCountedBytes 0L 'manual use does not consume automatic budget'
+    Equal $manualSummary.ManualEnableProbe.MonthCountedBytes 12582912L 'manual reservation is visible'
+    $null=Settle-RelayUsageProbe $fixture $id $manualRun -MeasurementKind Estimated -Bytes 5MB -Outcome Completed -At $april
+    $manualSummary=Get-RelayUsageSummary $fixture $id -At $april
+    Equal $manualSummary.ManualEnableProbe.DayCountedBytes 5242880L 'manual settlement uses actual attributed bytes'
+    Equal $manualSummary.ToolMonth.ManualEnableProbe.MonthCountedBytes 5242880L 'manual accounting is exposed to the widget'
+    Throws {Reserve-RelayUsageProbe $fixture $id $manualRun 12MB -At $april} 'UsageReservationConflict' 'a reservation cannot change budget class'
+    Throws {Reserve-RelayUsageProbe $fixture $id ([guid]::NewGuid()) 12MB -At $april -BudgetClass ManualEnable} 'UsageInvalidManualReservation' 'manual exemption requires an enable request'
+    Throws {Reserve-RelayUsageProbe $fixture $id ([guid]::NewGuid()) 13MB -At $april -BudgetClass ManualEnable -EnableRequestId $enableRequest} 'UsageInvalidManualReservation' 'manual exemption retains the round cap'
     Write-Output ('PASS '+$script:passed+' offline assertions')
 }finally{
     # Only this freshly-created workspace fixture, no recursive deletion.

@@ -10,6 +10,8 @@ param(
     [string]$Source='core-total',
     [string]$CounterEpoch='default',
     [string]$Outcome='Completed',
+    [ValidateSet('Automatic','ManualEnable')][string]$BudgetClass='Automatic',
+    [guid]$EnableRequestId=[guid]::Empty,
     [long]$Upload=0,[long]$Download=0,[long]$Total=0,[long]$Expire=0,
     [datetimeoffset]$At=[datetimeoffset]::UtcNow
 )
@@ -140,6 +142,11 @@ function Assert-RelayUsageLedger {
                 if(-not[guid]::TryParse($rid,[ref]$g)-or$r-isnot[Collections.IDictionary]-or$r.Month-cne$monthKey-or-not$month.Days.Contains($r.Day)-or$r.State-notin@('Reserved','SettledObserved','SettledEstimated','SettledUnknown')){throw 'UsageLedgerCorrupt'}
                 $n=Convert-RelayUsageBytes $r.ReservedBytes;$charged=Convert-RelayUsageBytes $r.ChargedBytes
                 if($n-le0){throw 'UsageLedgerCorrupt'}
+                if($r.Contains('BudgetClass')-and$r.BudgetClass-notin@('Automatic','ManualEnable')){throw 'UsageLedgerCorrupt'}
+                if($r.Contains('BudgetClass')-and$r.BudgetClass-ceq'ManualEnable'){
+                    $enableId=[guid]::Empty
+                    if($n-gt12MB-or-not$r.Contains('EnableRequestId')-or-not[guid]::TryParse([string]$r.EnableRequestId,[ref]$enableId)-or$enableId-eq[guid]::Empty){throw 'UsageLedgerCorrupt'}
+                }
                 if($r.State-ceq'Reserved'){if($charged-ne0){throw 'UsageLedgerCorrupt'};$reserved=Add-RelayUsageNumber $reserved $n}else{$settled=Add-RelayUsageNumber $settled $charged}
             }
             if($reserved-ne[long]$month.ProbeReservedBytes-or$settled-ne[long]$month.ProbeSettledBytes){throw 'UsageLedgerCorrupt'}
@@ -239,28 +246,38 @@ function Find-RelayUsageReservation {
 }
 
 function Get-RelayUsageProbeTotals {
-    param($Ledger,$Period)
+    param($Ledger,$Period,[ValidateSet('Automatic','ManualEnable')][string]$BudgetClass='Automatic')
     $monthly=0L;$daily=0L;$reserved=0L;$settled=0L
     foreach($sub in $Ledger.Subscriptions.Values){
         if(-not$sub.Months.Contains($Period.Month)){continue};$m=$sub.Months[$Period.Month]
-        $reserved=Add-RelayUsageNumber $reserved $m.ProbeReservedBytes;$settled=Add-RelayUsageNumber $settled $m.ProbeSettledBytes
-        if($m.Days.Contains($Period.Day)){$d=$m.Days[$Period.Day];$daily=Add-RelayUsageNumber $daily (Add-RelayUsageNumber $d.ProbeReservedBytes $d.ProbeSettledBytes)}
+        foreach($r in $m.Reservations.Values){
+            $kind=if($r.Contains('BudgetClass')){[string]$r.BudgetClass}else{'Automatic'}
+            if($kind-cne$BudgetClass){continue}
+            $counted=if($r.State-ceq'Reserved'){[long]$r.ReservedBytes}else{[long]$r.ChargedBytes}
+            if($r.State-ceq'Reserved'){$reserved=Add-RelayUsageNumber $reserved $counted}else{$settled=Add-RelayUsageNumber $settled $counted}
+            if($r.Day-ceq$Period.Day){$daily=Add-RelayUsageNumber $daily $counted}
+        }
     }
     $monthly=Add-RelayUsageNumber $reserved $settled
     return @{Monthly=$monthly;Daily=$daily;Reserved=$reserved;Settled=$settled}
 }
 
 function Reserve-RelayUsageProbe {
-    param([Parameter(Mandatory)][string]$RootDirectory,[Parameter(Mandatory)][string]$SubscriptionId,[Parameter(Mandatory)][guid]$RequestId,[Parameter(Mandatory)][long]$Bytes,[datetimeoffset]$At=[datetimeoffset]::UtcNow)
+    param([Parameter(Mandatory)][string]$RootDirectory,[Parameter(Mandatory)][string]$SubscriptionId,[Parameter(Mandatory)][guid]$RequestId,[Parameter(Mandatory)][long]$Bytes,[datetimeoffset]$At=[datetimeoffset]::UtcNow,[ValidateSet('Automatic','ManualEnable')][string]$BudgetClass='Automatic',[guid]$EnableRequestId=[guid]::Empty)
     if($RequestId-eq[guid]::Empty-or$Bytes-le0){throw 'UsageInvalidReservation'};$Bytes=Convert-RelayUsageBytes $Bytes;$period=Get-RelayUsagePeriod $At;$id=$RequestId.ToString('D')
+    if($BudgetClass-ceq'ManualEnable'-and($EnableRequestId-eq[guid]::Empty-or$Bytes-gt12MB)){throw 'UsageInvalidManualReservation'}
     Invoke-RelayUsageTransaction $RootDirectory {
         param($ledger)
         $sub=Get-RelayUsageSubscription $ledger $SubscriptionId $At;$old=Find-RelayUsageReservation $sub $id
-        if($old){if([long]$old.Record.ReservedBytes-ne$Bytes){throw 'UsageReservationConflict'};return @{Allowed=$true;Idempotent=$true;State=$old.Record.State;RequestId=$id;Month=$old.Record.Month;Day=$old.Record.Day}}
+        if($old){
+            $oldClass=if($old.Record.Contains('BudgetClass')){[string]$old.Record.BudgetClass}else{'Automatic'}
+            if([long]$old.Record.ReservedBytes-ne$Bytes-or$oldClass-cne$BudgetClass-or($BudgetClass-ceq'ManualEnable'-and$old.Record.EnableRequestId-cne$EnableRequestId.ToString('D'))){throw 'UsageReservationConflict'}
+            return @{Allowed=$true;Idempotent=$true;State=$old.Record.State;RequestId=$id;Month=$old.Record.Month;Day=$old.Record.Day}
+        }
         $m=Get-RelayUsageMonth $sub $period;$day=$m.Days[$period.Day]
         $totals=Get-RelayUsageProbeTotals $ledger $period;$monthly=$totals.Monthly;$daily=$totals.Daily
-        if([decimal]$monthly+$Bytes-gt[long]$ledger.Limits.AutomaticProbeMonthlyBytes-or[decimal]$daily+$Bytes-gt[long]$ledger.Limits.AutomaticProbeDailyBytes){return @{Allowed=$false;Reason='AutomaticProbeBudgetReached';Month=$period.Month;Day=$period.Day}}
-        $m.Reservations[$id]=@{RequestId=$id;Month=$period.Month;Day=$period.Day;ReservedBytes=$Bytes;ChargedBytes=0L;State='Reserved';CreatedUtc=$At.ToUniversalTime().ToString('o');SettledUtc=$null;Outcome=$null}
+        if($BudgetClass-ceq'Automatic'-and([decimal]$monthly+$Bytes-gt[long]$ledger.Limits.AutomaticProbeMonthlyBytes-or[decimal]$daily+$Bytes-gt[long]$ledger.Limits.AutomaticProbeDailyBytes)){return @{Allowed=$false;Reason='AutomaticProbeBudgetReached';Month=$period.Month;Day=$period.Day}}
+        $m.Reservations[$id]=@{RequestId=$id;Month=$period.Month;Day=$period.Day;BudgetClass=$BudgetClass;EnableRequestId=$(if($BudgetClass-ceq'ManualEnable'){$EnableRequestId.ToString('D')}else{$null});ReservedBytes=$Bytes;ChargedBytes=0L;State='Reserved';CreatedUtc=$At.ToUniversalTime().ToString('o');SettledUtc=$null;Outcome=$null}
         $m.ProbeReservedBytes=Add-RelayUsageNumber $m.ProbeReservedBytes $Bytes;$day.ProbeReservedBytes=Add-RelayUsageNumber $day.ProbeReservedBytes $Bytes
         return @{Allowed=$true;Idempotent=$false;State='Reserved';RequestId=$id;Month=$period.Month;Day=$period.Day}
     } $At
@@ -394,6 +411,8 @@ function New-RelayUsageStatus {
     $m=if($sub-and$sub.Months.Contains($period.Month)){$sub.Months[$period.Month]}else{$null}
     $totals=Get-RelayUsageProbeTotals $Ledger $period
     $probe=@{Scope='ToolAllSubscriptions';MonthlyBudgetBytes=$Ledger.Limits.AutomaticProbeMonthlyBytes;DailyBudgetBytes=$Ledger.Limits.AutomaticProbeDailyBytes;MonthCountedBytes=$totals.Monthly;DayCountedBytes=$totals.Daily;MonthRemainingBytes=[Math]::Max([long]0,([long]$Ledger.Limits.AutomaticProbeMonthlyBytes-[long]$totals.Monthly));DayRemainingBytes=[Math]::Max([long]0,([long]$Ledger.Limits.AutomaticProbeDailyBytes-[long]$totals.Daily));ReservedBytes=$totals.Reserved;SettledBytes=$totals.Settled}
+    $manualTotals=Get-RelayUsageProbeTotals $Ledger $period ManualEnable
+    $manual=@{Scope='ToolAllSubscriptions';Trigger='ManualEnable';AutomaticBudgetApplies=$false;MonthCountedBytes=$manualTotals.Monthly;DayCountedBytes=$manualTotals.Daily;ReservedBytes=$manualTotals.Reserved;SettledBytes=$manualTotals.Settled}
     $latest=if($sub){@($sub.ProviderSnapshots)|Select-Object -Last 1}else{$null};$provider=$null
     if($latest){
         $expiry=$null;if([long]$latest.Expire-gt0){try{$expiry=[datetimeoffset]::FromUnixTimeSeconds([long]$latest.Expire).ToString('o')}catch{}}
@@ -405,10 +424,10 @@ function New-RelayUsageStatus {
     $estimated=if($m){[long]$m.EstimatedBytes}else{0L};$observed=if($m){[long]$m.ObservedBytes}else{0L}
     $history=@(if($sub){foreach($key in @($sub.Months.Keys|Sort-Object)){$h=$sub.Months[$key];@{Month=$key;TrackedBytes=$h.ObservedBytes;EstimatedBytes=$h.EstimatedBytes;ProbeSettledBytes=$h.ProbeSettledBytes;ProbeReservedBytes=$h.ProbeReservedBytes}}})
     return @{SchemaVersion=1;AccountingState='Ready';SubscriptionId=$SubscriptionId;UpdatedUtc=$At.ToUniversalTime().ToString('o');LedgerUpdatedUtc=$Ledger.UpdatedUtc;
-        ProviderAccount=$provider;ToolMonth=@{Month=$period.Month;Timezone='Asia/Shanghai';TrackedBytes=$observed;HealthEstimatedBytes=$health;OtherEstimatedBytes=$estimated-$health;UnknownAttributionTrackedBytes=$unknown;UnknownAttributionEstimatedBytes=$unknownEstimated;UnknownAttributionScope='AllSubscriptions';AllSubscriptionsTrackedBytes=$globalTracked;AutomaticProbe=$probe};History=$history;ProviderHistory=$(if($sub){@($sub.ProviderHistory.Values|Sort-Object Month)}else{@()});Coverage=$Ledger.Coverage;
+        ProviderAccount=$provider;ToolMonth=@{Month=$period.Month;Timezone='Asia/Shanghai';TrackedBytes=$observed;HealthEstimatedBytes=$health;OtherEstimatedBytes=$estimated-$health;UnknownAttributionTrackedBytes=$unknown;UnknownAttributionEstimatedBytes=$unknownEstimated;UnknownAttributionScope='AllSubscriptions';AllSubscriptionsTrackedBytes=$globalTracked;AutomaticProbe=$probe;ManualEnableProbe=$manual};History=$history;ProviderHistory=$(if($sub){@($sub.ProviderHistory.Values|Sort-Object Month)}else{@()});Coverage=$Ledger.Coverage;
         # Compatible machine-facing fields; consumers should display the clearer
         # ProviderAccount/ToolMonth separation above, never sum probe + tracked.
-        Month=$period.Month;Day=$period.Day;Timezone='Asia/Shanghai';ObservedBytes=$observed;EstimatedBytes=$estimated;AutomaticProbe=$probe;Scopes=$(if($m){$m.Scopes}else{@{}})}
+        Month=$period.Month;Day=$period.Day;Timezone='Asia/Shanghai';ObservedBytes=$observed;EstimatedBytes=$estimated;AutomaticProbe=$probe;ManualEnableProbe=$manual;Scopes=$(if($m){$m.Scopes}else{@{}})}
 }
 
 function Get-RelayUsageSummary {
@@ -436,7 +455,7 @@ if($MyInvocation.InvocationName-ne'.'-and$Action-cne'None'){
             Initialize {Initialize-RelayUsageLedger -RootDirectory $RootDirectory -At $At}
             Summary {Get-RelayUsageSummary @common}
             Publish {Publish-RelayUsageStatus @common}
-            Reserve {Reserve-RelayUsageProbe @common -RequestId $RequestId -Bytes $Bytes}
+            Reserve {Reserve-RelayUsageProbe @common -RequestId $RequestId -Bytes $Bytes -BudgetClass $BudgetClass -EnableRequestId $EnableRequestId}
             Settle {Settle-RelayUsageProbe @common -RequestId $RequestId -Bytes $Bytes -MeasurementKind $MeasurementKind -Outcome $Outcome}
             AddBytes {if($MeasurementKind-ceq'Unknown'){throw 'UsageInvalidMeasurementKind'};Add-RelayUsageBytes @common -EventId $RequestId -Bytes $Bytes -MeasurementKind $MeasurementKind -Scope $Scope}
             Counter {Add-RelayUsageCounterSample @common -CounterBytes $Bytes -Source $Source -CounterEpoch $CounterEpoch -Scope $Scope}
