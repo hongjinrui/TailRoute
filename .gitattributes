@@ -1,0 +1,9 @@
+* text=auto
+*.ps1 text eol=lf
+*.tpl text eol=lf
+*.go text eol=lf
+*.cjs text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf

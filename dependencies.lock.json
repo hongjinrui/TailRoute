@@ -1,0 +1,23 @@
+{
+  "SchemaVersion": 1,
+  "PowerShell": {
+    "Version": "7.6.9",
+    "Url": "https://github.com/PowerShell/PowerShell/releases/download/v7.6.9/PowerShell-7.6.9-win-x64.zip",
+    "Sha256": "ce7484804c0f0ad4dda10c958e71acdaf7eebfb22505c1b480f89e0e9f1da94d"
+  },
+  "Node": {
+    "Version": "24.19.0",
+    "Url": "https://nodejs.org/dist/v24.19.0/node-v24.19.0-win-x64.zip",
+    "Sha256": "57f71ab3652e797d84acddc79c81cc9ff1c6ddb2a1974cdb83f00fee9bff4c73"
+  },
+  "Mihomo": {
+    "Version": "1.19.21",
+    "Url": "https://github.com/MetaCubeX/mihomo/releases/download/v1.19.21/mihomo-windows-amd64-compatible-v1.19.21.zip",
+    "Sha256": "fa69c639504f47dafaf300dbdb63ce93f0387b73b5ec08f08c8ee4edc8df4787"
+  },
+  "Wintun": {
+    "Version": "0.14.1",
+    "Url": "https://www.wintun.net/builds/wintun-0.14.1.zip",
+    "Sha256": "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
+  }
+}
