@@ -9,6 +9,7 @@ $render=Join-Path $project '.build\test-render';[void][IO.Directory]::CreateDire
 & (Join-Path $project 'tests\powershell\Configuration.Tests.ps1') -Project $project -RenderDirectory $render
 & (Join-Path $project 'tests\powershell\Deployment.Tests.ps1') -Project $project -RenderDirectory $render
 & (Join-Path $project 'tests\powershell\RouteScheduling.Tests.ps1') -Project $project -RenderDirectory $render
+& (Join-Path $project 'tests\powershell\Downloads.Tests.ps1') -Project $project
 & (Join-Path $project 'tests\powershell\Packaging.Tests.ps1') -Project $project -RenderDirectory $render
  Copy-Item -LiteralPath (Join-Path $project 'tests\powershell\Usage.Tests.ps1') -Destination (Join-Path $render 'runtime\Usage.Tests.ps1') -Force
  & (Join-Path $render 'runtime\Usage.Tests.ps1')

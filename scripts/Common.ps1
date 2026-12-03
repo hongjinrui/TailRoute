@@ -162,7 +162,14 @@ function Save-RuntimeArchive([uri]$Uri,[string]$Destination) {
         $arguments = @('--fail','--location','--silent','--show-error','--connect-timeout','20','--max-time','600','--retry','2','--retry-delay','2')
         if (-not ($env:HTTPS_PROXY -or $env:HTTP_PROXY -or $env:ALL_PROXY)) {
             $proxy = [Net.Http.HttpClient]::DefaultProxy
-            if (-not $proxy.IsBypassed($Uri)) { $arguments += @('--proxy',$proxy.GetProxy($Uri).AbsoluteUri) }
+            if ($proxy -and -not $proxy.IsBypassed($Uri)) {
+                $proxyUri = $proxy.GetProxy($Uri)
+                # Some Windows/.NET proxy implementations return null for a
+                # direct route even when IsBypassed returns false.
+                if ($proxyUri -and $proxyUri.IsAbsoluteUri -and $proxyUri.AbsoluteUri -cne $Uri.AbsoluteUri) {
+                    $arguments += @('--proxy',$proxyUri.AbsoluteUri)
+                }
+            }
         }
         $arguments += @('--output',$Destination,$Uri.AbsoluteUri)
         & $curl.Source @arguments
